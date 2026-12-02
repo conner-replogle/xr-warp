@@ -119,10 +119,20 @@ pub fn glasses() -> Result<Option<Monitor>> {
     Ok(monitors()?.into_iter().find(|m| m.is_glasses()))
 }
 
-/// Sets a monitor's mode at scale 1 where it is (Hyprland 0.56's Lua config API, as xreal-spatial-desk).
+/// Turns a monitor on at `mode`, scale 1, where it is (right of the others if it was off), through
+/// Hyprland 0.56's Lua config API (as xreal-spatial-desk).
 pub fn set_mode(m: &Monitor, mode: &str) -> Result<()> {
-    let lua = format!(r#"hl.monitor({{ output = "{}", mode = "{}", position = "{}x{}", scale = 1 }})"#, m.name, mode, m.x, m.y);
-    let out = Command::new("hyprctl").args(["eval", &lua]).output().context("hyprctl eval")?;
+    let position = if m.disabled || m.x < 0 { "auto-right".to_string() } else { format!("{}x{}", m.x, m.y) };
+    eval(&format!(r#"hl.monitor({{ output = "{}", disabled = false, mode = "{}", position = "{}", scale = 1 }})"#, m.name, mode, position))
+}
+
+/// Turns a monitor off.
+pub fn disable(m: &Monitor) -> Result<()> {
+    eval(&format!(r#"hl.monitor({{ output = "{}", disabled = true }})"#, m.name))
+}
+
+fn eval(lua: &str) -> Result<()> {
+    let out = Command::new("hyprctl").args(["eval", lua]).output().context("hyprctl eval")?;
     if !out.status.success() {
         bail!("hyprctl eval failed: {}", String::from_utf8_lossy(&out.stdout));
     }

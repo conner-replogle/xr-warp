@@ -215,6 +215,7 @@ fn main() -> Result<()> {
             "spatial": control.get(control::GET_SPATIAL_MODE).and_then(|r| r.number()),
             "stabilizer": control.get(control::GET_STABILIZER).and_then(|r| r.number()),
             "hypr_mode": glasses.mode_string(),
+            "hypr_disabled": glasses.disabled,
             "host_render": false,
         }),
     };
@@ -222,34 +223,41 @@ fn main() -> Result<()> {
     save_state(&state);
     eprintln!("before: {before}");
 
-    // 4. The panel's own 16:10 shape (1920x1200), then that mode in Hyprland at scale 1, 60 Hz
-    //    (host render takes 60 or 72 Hz only).
-    if !glasses.offers(1920, 1200, 60) {
-        eprintln!("switching the glasses to 16:10");
-        control.set(control::SET_ASPECT, control::ASPECT_16_10);
-        glasses = wait_for_glasses_mode(1920, 1200, 60, Duration::from_secs(15))?;
-    }
-    if !glasses.runs(1920, 1200, 60.0) {
-        hypr::set_mode(&glasses, "1920x1200@60")?;
-        let end = Instant::now() + Duration::from_secs(8);
-        loop {
-            std::thread::sleep(Duration::from_millis(300));
-            glasses = hypr::glasses()?.context("the glasses' monitor went away")?;
-            if glasses.runs(1920, 1200, 60.0) {
-                break;
-            }
-            if Instant::now() > end {
-                bail!("the glasses' monitor didn't take 1920x1200@60 at scale 1 (now {} scale {})", glasses.mode_string(), glasses.scale);
-            }
+    // Everything from here is put back below, also when a step fails.
+    let result = (|| -> Result<()> {
+        // 4. The panel's own 16:10 shape (1920x1200), then that mode in Hyprland at scale 1, 60 Hz
+        //    (host render takes 60 or 72 Hz only).
+        if !glasses.offers(1920, 1200, 60) {
+            eprintln!("switching the glasses to 16:10");
+            control.set(control::SET_ASPECT, control::ASPECT_16_10);
+            glasses = wait_for_glasses_mode(1920, 1200, 60, Duration::from_secs(15))?;
         }
-        std::thread::sleep(Duration::from_secs(1)); // Hyprland settles the new mode
-    }
+        if !glasses.runs(1920, 1200, 60.0) {
+            hypr::set_mode(&glasses, "1920x1200@60")?;
+            let end = Instant::now() + Duration::from_secs(8);
+            loop {
+                std::thread::sleep(Duration::from_millis(300));
+                glasses = hypr::glasses()?.context("the glasses' monitor went away")?;
+                if glasses.runs(1920, 1200, 60.0) {
+                    break;
+                }
+                if Instant::now() > end {
+                    if glasses.disabled {
+                        bail!("Hyprland won't turn the glasses' monitor on: it probably sees them as a non-desktop (VR) display. \
+                               If an EDID override is set, reset it: sudo sh -c 'for f in /sys/kernel/debug/dri/*/{}/edid_override; do echo reset > \"$f\"; done' and replug", glasses.name);
+                    }
+                    bail!("the glasses' monitor didn't take 1920x1200@60 at scale 1 (now {} scale {})", glasses.mode_string(), glasses.scale);
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1)); // Hyprland settles the new mode
+        }
 
-    // 5. Follow mode with the stabilizer off (stabilizer first: on the 1S it drops Anchor to Follow).
-    control.set(control::SET_STABILIZER, 0);
-    control.set(control::SET_SPATIAL_MODE, control::FOLLOW);
+        // 5. Follow mode with the stabilizer off (stabilizer first: on the 1S it drops Anchor to Follow).
+        control.set(control::SET_STABILIZER, 0);
+        control.set(control::SET_SPATIAL_MODE, control::FOLLOW);
 
-    let result = run(&args, &control, &tracker, tan, &mut state);
+        run(&args, &control, &tracker, tan, &mut state)
+    })();
 
     // Put everything back.
     eprintln!("putting the glasses back");
@@ -268,7 +276,13 @@ fn main() -> Result<()> {
         control.set(control::SET_ASPECT, a as u32);
         std::thread::sleep(Duration::from_secs(3));
     }
-    if let (Some(mode), Ok(Some(g))) = (before["hypr_mode"].as_str(), hypr::glasses()) {
+    if before["hypr_disabled"].as_bool() == Some(true) {
+        if let Ok(Some(g)) = hypr::glasses() {
+            if !g.disabled {
+                let _ = hypr::disable(&g);
+            }
+        }
+    } else if let (Some(mode), Ok(Some(g))) = (before["hypr_mode"].as_str(), hypr::glasses()) {
         if g.mode_string() != mode {
             let (w, rest) = mode.split_once('x').unwrap_or(("0", "0@0"));
             let (h, hz) = rest.split_once('@').unwrap_or(("0", "0"));
