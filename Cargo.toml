@@ -1,0 +1,21 @@
+[package]
+name = "xr-warp"
+version = "0.1.0"
+edition = "2021"
+description = "Your connected monitors, held still around you in XREAL 1S glasses (host render / late warp) on Hyprland"
+
+[dependencies]
+anyhow = "1"
+glam = "0.29"
+glow = "0.17"
+khronos-egl = { version = "6", features = ["static"] }
+libc = "0.2"
+memmap2 = "0.9"
+serde_json = "1"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[profile.release]
+debug = 1
