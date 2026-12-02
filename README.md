@@ -36,8 +36,8 @@ checking capture and rendering.
 | `src/control.rs` | Control port 52999: framing, requests, reconnecting connection |
 | `src/imu.rs` | IMU stream 52998 |
 | `src/tracker.rs` | Kalman filter + head tracker |
-| `src/capture.rs` | Monitor capture (ext-image-copy-capture, shared memory) |
-| `src/render.rs` | Overlay on the glasses' monitor, EGL/GLES, record stamp |
+| `src/capture.rs` | Monitor capture (ext-image-copy-capture): zero copy into GBM dmabufs, shared memory as a fallback |
+| `src/render.rs` | Overlay on the glasses' monitor, EGL/GLES, dmabuf import + GPU copy into mipmapped textures, record stamp |
 | `src/hypr.rs` | Hyprland instance, monitors, modes |
 
 The glasses' own log (0x2828) is never turned on: with ufw it hangs their control port.

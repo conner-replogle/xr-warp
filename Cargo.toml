@@ -6,6 +6,8 @@ description = "Your connected monitors, held still around you in XREAL 1S glasse
 
 [dependencies]
 anyhow = "1"
+drm-fourcc = "2.2"
+gbm = { version = "0.18", default-features = false }
 glam = "0.29"
 glow = "0.17"
 khronos-egl = { version = "6", features = ["static"] }

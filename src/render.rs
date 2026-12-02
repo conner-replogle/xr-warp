@@ -3,7 +3,8 @@
 //! (host render: the glasses late-warp it to the newest pose and correct for the lenses themselves).
 //! What the Mac app's `SpaceView` does, minus everything but the screens.
 
-use crate::capture::Shared;
+use crate::capture::{Dmabuf, Shared};
+use std::collections::HashMap;
 use crate::hostrender;
 use anyhow::{bail, Context, Result};
 use glam::{DMat4, DQuat, DVec3};
@@ -72,6 +73,71 @@ struct GpuScreen {
     has_picture: bool,
     rgba: bool,
     upload: Vec<u8>,
+    /// Framebuffer over `tex` level 0 (the GPU copy's target).
+    mip_fbo: glow::Framebuffer,
+    /// Each capture dmabuf imported once: id -> (image, texture over it, framebuffer over that).
+    imports: HashMap<u64, (khronos_egl::Image, glow::Texture, glow::Framebuffer)>,
+}
+
+type ImageTargetFn = unsafe extern "system" fn(target: u32, image: *const c_void);
+
+// EGL_EXT_image_dma_buf_import (+ _modifiers)
+const EGL_LINUX_DMA_BUF_EXT: u32 = 0x3270;
+const EGL_LINUX_DRM_FOURCC_EXT: usize = 0x3271;
+const PLANE_ATTRS: [[usize; 5]; 4] = [
+    // fd, offset, pitch, modifier lo, modifier hi
+    [0x3272, 0x3273, 0x3274, 0x3443, 0x3444],
+    [0x3275, 0x3276, 0x3277, 0x3445, 0x3446],
+    [0x3278, 0x3279, 0x327A, 0x3447, 0x3448],
+    [0x3440, 0x3441, 0x3442, 0x3449, 0x344A],
+];
+
+/// Imports a capture dmabuf as a texture with a framebuffer over it (to copy from on the GPU).
+unsafe fn import(
+    egl: &khronos_egl::Instance<khronos_egl::Static>,
+    display: khronos_egl::Display,
+    gl: &glow::Context,
+    target: ImageTargetFn,
+    d: &Dmabuf,
+) -> Result<(khronos_egl::Image, glow::Texture, glow::Framebuffer)> {
+    use std::os::fd::AsRawFd;
+    let mut attrs: Vec<usize> = vec![
+        khronos_egl::WIDTH as usize, d.width as usize,
+        khronos_egl::HEIGHT as usize, d.height as usize,
+        EGL_LINUX_DRM_FOURCC_EXT, d.fourcc as usize,
+    ];
+    for (i, (fd, offset, stride)) in d.planes.iter().enumerate().take(4) {
+        let a = PLANE_ATTRS[i];
+        attrs.extend_from_slice(&[a[0], fd.as_raw_fd() as usize, a[1], *offset as usize, a[2], *stride as usize]);
+        if d.modifier != 0x00ff_ffff_ffff_ffff {
+            attrs.extend_from_slice(&[a[3], (d.modifier & 0xffff_ffff) as usize, a[4], (d.modifier >> 32) as usize]);
+        }
+    }
+    attrs.push(khronos_egl::NONE as usize);
+    let image = egl
+        .create_image(
+            display,
+            khronos_egl::Context::from_ptr(khronos_egl::NO_CONTEXT),
+            EGL_LINUX_DMA_BUF_EXT,
+            khronos_egl::ClientBuffer::from_ptr(std::ptr::null_mut()),
+            &attrs,
+        )
+        .context("eglCreateImage (dmabuf)")?;
+    let tex = gl.create_texture().map_err(anyhow::Error::msg)?;
+    gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+    target(glow::TEXTURE_2D, image.as_ptr());
+    let fbo = gl.create_framebuffer().map_err(anyhow::Error::msg)?;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(tex), 0);
+    let ok = gl.check_framebuffer_status(glow::FRAMEBUFFER) == glow::FRAMEBUFFER_COMPLETE;
+    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    if !ok || gl.get_error() != glow::NO_ERROR {
+        gl.delete_framebuffer(fbo);
+        gl.delete_texture(tex);
+        let _ = egl.destroy_image(display, image);
+        bail!("the imported dmabuf can't be read as a framebuffer");
+    }
+    Ok((image, tex, fbo))
 }
 
 pub struct Renderer {
@@ -96,6 +162,7 @@ pub struct Renderer {
     pub width: u32,
     pub height: u32,
     screens: Vec<GpuScreen>,
+    image_target: Option<ImageTargetFn>,
     pub frame: u64,
 }
 
@@ -220,7 +287,8 @@ impl Renderer {
                 if anisotropic {
                     gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY_EXT, 8.0);
                 }
-                gpu.push(GpuScreen { vao, count: (m.len() / 5) as i32, tex, size: (0, 0), has_picture: false, rgba: false, upload: vec![] });
+                let mip_fbo = gl.create_framebuffer().map_err(anyhow::Error::msg)?;
+                gpu.push(GpuScreen { vao, count: (m.len() / 5) as i32, tex, size: (0, 0), has_picture: false, rgba: false, upload: vec![], mip_fbo, imports: HashMap::new() });
             }
 
             // 4x multisampled target, resolved into the window's buffer.
@@ -252,6 +320,9 @@ impl Renderer {
             gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
 
+            let image_target = egl
+                .get_proc_address("glEGLImageTargetTexture2DOES")
+                .map(|p| std::mem::transmute::<extern "system" fn(), ImageTargetFn>(p));
             Ok(Renderer {
                 conn,
                 queue,
@@ -274,6 +345,7 @@ impl Renderer {
                 width,
                 height,
                 screens: gpu,
+                image_target,
                 frame: 0,
             })
         }
@@ -291,24 +363,61 @@ impl Renderer {
         let gl = &self.gl;
         let (w, h) = (self.width as i32, self.height as i32);
         unsafe {
-            // New pictures from the captures (swapped out of the capture thread's hands, uploaded here).
+            // New pictures from the captures: a dmabuf is copied on the GPU (zero copy); shared memory is
+            // swapped out of the capture thread's hands and uploaded.
+            let (egl, display, target) = (&self.egl, self.display, self.image_target);
             for (g, s) in self.screens.iter_mut().zip(screens) {
-                {
-                    let mut sh = s.source.lock().unwrap();
-                    if !sh.fresh {
-                        continue;
-                    }
-                    sh.fresh = false;
-                    std::mem::swap(&mut g.upload, &mut sh.pixels);
-                    g.rgba = sh.rgba;
-                    if g.size != (sh.width, sh.height) {
-                        g.size = (sh.width, sh.height);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
-                        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, sh.width as i32, sh.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+                let mut sh = s.source.lock().unwrap();
+                if !sh.fresh {
+                    continue;
+                }
+                sh.fresh = false;
+                let size = (sh.width, sh.height);
+                if g.size != size {
+                    g.size = size;
+                    gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
+                    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, size.0 as i32, size.1 as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.mip_fbo));
+                    gl.framebuffer_texture_2d(glow::FRAMEBUFFER, glow::COLOR_ATTACHMENT0, glow::TEXTURE_2D, Some(g.tex), 0);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    for (_, (img, t, f)) in g.imports.drain() {
+                        gl.delete_framebuffer(f);
+                        gl.delete_texture(t);
+                        let _ = egl.destroy_image(display, img);
                     }
                 }
+                if let Some(d) = sh.dmabuf.clone() {
+                    if !g.imports.contains_key(&d.id) {
+                        let got = match target {
+                            Some(t) => import(egl, display, gl, t, &d),
+                            None => Err(anyhow::anyhow!("no glEGLImageTargetTexture2DOES")),
+                        };
+                        match got {
+                            Ok(i) => {
+                                g.imports.insert(d.id, i);
+                            }
+                            Err(e) => {
+                                eprintln!("[render] {}: zero copy unavailable ({e:#}); using shared memory", s.name);
+                                sh.dmabuf_broken = true;
+                                continue;
+                            }
+                        }
+                    }
+                    drop(sh);
+                    let (_, _, fbo) = g.imports[&d.id];
+                    gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(fbo));
+                    gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(g.mip_fbo));
+                    gl.blit_framebuffer(0, 0, size.0 as i32, size.1 as i32, 0, 0, size.0 as i32, size.1 as i32, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+                    gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                    g.rgba = true; // sampled through EGL: channels already in order
+                } else {
+                    std::mem::swap(&mut g.upload, &mut sh.pixels);
+                    g.rgba = sh.rgba;
+                    drop(sh);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
+                    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, size.0 as i32, size.1 as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&g.upload)));
+                }
                 gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
-                gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, g.size.0 as i32, g.size.1 as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&g.upload)));
                 gl.generate_mipmap(glow::TEXTURE_2D);
                 g.has_picture = true;
             }

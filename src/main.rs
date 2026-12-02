@@ -419,7 +419,8 @@ fn preview(args: &Args, output: &str) -> Result<()> {
         let record = hostrender::record_row(quat4(head), tan.0 as f32, tan.1 as f32, r.frame, true, r.width as usize);
         if let Some(px) = r.draw(&screens, head, tan, record.as_deref(), r.frame % 120 == 10)? {
             let got: Vec<u8> = px.chunks(4).map(|p| (p[0] > 127) as u8).collect();
-            eprintln!("frame {}: record {}", r.frame, if hostrender::decode(&got).is_some() { "decodes" } else { "does NOT decode" });
+            let caps: Vec<String> = screens.iter().map(|s| format!("{} {}", s.name, s.source.lock().unwrap().frames)).collect();
+            eprintln!("frame {}: record {}; captured frames: {}", r.frame, if hostrender::decode(&got).is_some() { "decodes" } else { "does NOT decode" }, caps.join(", "));
         }
     }
     running.store(false, Ordering::Relaxed);
