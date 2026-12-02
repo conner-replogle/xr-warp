@@ -60,8 +60,9 @@ pub struct Menu {
     version: u64,
 }
 
-fn system_font() -> Option<FontVec> {
-    let out = std::process::Command::new("fc-match").args(["-f", "%{file}", "sans:bold"]).output().ok()?;
+/// The font fontconfig picks for `pattern` ("sans", "sans:bold").
+pub fn system_font(pattern: &str) -> Option<FontVec> {
+    let out = std::process::Command::new("fc-match").args(["-f", "%{file}", pattern]).output().ok()?;
     let path = String::from_utf8(out.stdout).ok()?;
     FontVec::try_from_vec(std::fs::read(path.trim()).ok()?).ok()
 }
@@ -74,7 +75,7 @@ impl Menu {
             row: Row::Brightness,
             open_until: None,
             center: (0.0, 0.0),
-            font: system_font(),
+            font: system_font("sans:bold"),
             panel: None,
             version: 0,
         }

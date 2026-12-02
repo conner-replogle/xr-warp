@@ -360,3 +360,19 @@ mod tests {
         assert!(!firmware_supports_host_render("garbage"));
     }
 }
+
+#[cfg(test)]
+mod captured {
+    /// XR_WARP_ROWS=<raw rgb, 1920 wide> cargo test captured -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn decode_captured_rows() {
+        let path = std::env::var("XR_WARP_ROWS").unwrap();
+        let d = std::fs::read(path).unwrap();
+        for r in 0..2 {
+            let row: Vec<u8> = d[r * 1920 * 3..(r + 1) * 1920 * 3].chunks(3).map(|p| (p[0] > 127) as u8).collect();
+            let got = super::decode(&row);
+            println!("row {r}: {:?}", got.as_ref().map(|p| (p.len(), p.iter().take(24).map(|b| format!("{b:02x}")).collect::<String>())));
+        }
+    }
+}

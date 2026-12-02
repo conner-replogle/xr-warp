@@ -7,6 +7,7 @@
 //! the newest pose just before it lights up and corrects for the lenses.
 
 mod capture;
+mod cover;
 mod control;
 mod hostrender;
 mod hypr;
@@ -14,12 +15,14 @@ mod imu;
 mod menu;
 mod netlog;
 mod render;
+mod status;
+mod takeover;
 mod tracker;
 
 use anyhow::{bail, Context, Result};
 use glam::DQuat;
 use serde_json::{json, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -56,10 +59,13 @@ struct Args {
     predict_ms: f64,
     force_host_render: bool,
     preview: Option<String>,
+    restore_only: bool,
+    takeover: bool,
+    takeover_preview: bool,
 }
 
 fn parse_args() -> Result<Args> {
-    let mut a = Args { center: None, width_deg: 40.0, predict_ms: 30.0, force_host_render: false, preview: None };
+    let mut a = Args { center: None, width_deg: 40.0, predict_ms: 30.0, force_host_render: false, preview: None, restore_only: false, takeover: true, takeover_preview: false };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -67,11 +73,21 @@ fn parse_args() -> Result<Args> {
             "--width" => a.width_deg = it.next().context("--width DEGREES")?.parse()?,
             "--predict-ms" => a.predict_ms = it.next().context("--predict-ms MS")?.parse()?,
             "--force-host-render" => a.force_host_render = true,
+            "--restore" => a.restore_only = true,
+            "--no-takeover" => a.takeover = false,
+            "--takeover" => a.takeover_preview = true,
+            "--stop" => {
+                // Stop a running xr-warp (it puts everything back); if none runs, put back what a dead
+                // one left. For the escape key binding.
+                if signal_others(libc::SIGTERM) > 0 {
+                    std::process::exit(0);
+                }
+                a.restore_only = true;
+            }
             "--preview" => a.preview = Some(it.next().context("--preview OUTPUT")?),
             "--recenter" => {
                 // Tell a running xr-warp to recenter (for a Hyprland key binding).
-                let st = std::process::Command::new("pkill").args(["-USR1", "-x", "xr-warp"]).status()?;
-                std::process::exit(if st.success() { 0 } else { 1 });
+                std::process::exit(if signal_others(libc::SIGUSR1) > 0 { 0 } else { 1 });
             }
             "-h" | "--help" => {
                 println!(
@@ -81,6 +97,9 @@ fn parse_args() -> Result<Args> {
                      --predict-ms MS    how far ahead the drawn pose is predicted (default 30)\n\
                      --force-host-render  skip the firmware check (2.1.0+)\n\
                      --recenter         recenter a running xr-warp (same as SIGUSR1)\n\
+                     --restore          only put back what a run that died left (monitors, glasses)\n\
+                     --stop             stop a running xr-warp, or --restore if none runs\n\
+                     --no-takeover      leave the monitors on and show them as they are\n\
                      --preview OUTPUT   no glasses: draw on this Hyprland output, head swaying\n\n\
                      Ctrl+C (SIGINT/SIGTERM) quits and puts the glasses back."
                 );
@@ -90,6 +109,22 @@ fn parse_args() -> Result<Args> {
         }
     }
     Ok(a)
+}
+
+/// Sends `sig` to every other process named xr-warp (not this one: `pkill` would match it too).
+fn signal_others(sig: libc::c_int) -> usize {
+    let me = std::process::id();
+    let mut n = 0;
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else { continue };
+        if pid == me || std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim() != "xr-warp").unwrap_or(true) {
+            continue;
+        }
+        if unsafe { libc::kill(pid as i32, sig) } == 0 {
+            n += 1;
+        }
+    }
+    n
 }
 
 /// What we change on the glasses and in Hyprland, kept on disk until it is put back, so a run that dies
@@ -150,12 +185,14 @@ fn wait_for_glasses_mode(w: u32, h: u32, hz: u32, timeout: Duration) -> Result<h
 /// The monitors to show (all enabled ones but the glasses), placed by their Hyprland layout: the one
 /// straight ahead spans `width_deg`, the rest keep their sizes and positions relative to it.
 fn layout(monitors: &[hypr::Monitor], center: Option<&str>, width_deg: f64) -> Result<Vec<(hypr::Monitor, (f64, f64), (f64, f64))>> {
-    let shown: Vec<_> = monitors.iter().filter(|m| !m.disabled && !m.is_glasses()).cloned().collect();
+    // In glasses mode the twins are what's shown (the real monitors are dark); else every monitor.
+    let twins = monitors.iter().any(|m| takeover::is_twin(&m.name) && !m.disabled);
+    let shown: Vec<_> = monitors.iter().filter(|m| !m.disabled && !m.is_glasses() && (!twins || takeover::is_twin(&m.name))).cloned().collect();
     if shown.is_empty() {
         bail!("no monitors to show (only the glasses are on)");
     }
     let mid = match center {
-        Some(n) => shown.iter().find(|m| m.name == n).with_context(|| format!("no monitor {n}"))?,
+        Some(n) => shown.iter().find(|m| m.name == n || m.name == takeover::twin_name(n)).with_context(|| format!("no monitor {n}"))?,
         None => shown.iter().find(|m| m.focused).unwrap_or(&shown[0]),
     };
     let (mw, mh) = mid.logical_size();
@@ -184,12 +221,36 @@ fn main() -> Result<()> {
     if let Some(out) = &args.preview {
         return preview(&args, out);
     }
+    status::set(&[("phase", json!("starting"))]);
+    let result = glasses_main(&args);
+    match &result {
+        Ok(()) => status::remove(),
+        Err(e) => status::set(&[("phase", json!("failed")), ("error", json!(format!("{e:#}")))]),
+    }
+    result
+}
+
+fn glasses_main(args: &Args) -> Result<()> {
     let control = control::Conn::start("control", false);
+
+    if args.restore_only {
+        let Some(e) = std::fs::read(state_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+            eprintln!("nothing to put back");
+            return Ok(());
+        };
+        restore(&control, &e); // the monitors first, then the glasses if they answer
+        control.stop();
+        return Ok(());
+    }
 
     // A run that died left the glasses in host render (scene mode 1): end it before anything else.
     let earlier: Option<Value> = std::fs::read(state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
-    if let Some(e) = &earlier {
+    let mut earlier = earlier;
+    if let Some(e) = earlier.as_mut() {
         eprintln!("an earlier run didn't finish: undoing it ({})", state_path().display());
+        if let Some(plan) = e.as_object_mut().and_then(|o| o.remove("takeover")) {
+            takeover::release(&plan);
+        }
         if (e["host_render"].as_bool() == Some(true) || e["netlog"].as_bool() == Some(true)) && control.wait_connected(Duration::from_secs(10)) {
             if e["netlog"].as_bool() == Some(true) {
                 control.transact(netlog::COMMAND, &control::action_body(), Duration::from_secs(3));
@@ -200,6 +261,7 @@ fn main() -> Result<()> {
 
     let mut glasses = hypr::glasses()?.context("no XREAL glasses among Hyprland's monitors (plugged in, display on?)")?;
     eprintln!("glasses: {} ({}) at {}", glasses.name, glasses.description, glasses.mode_string());
+    status::set(&[("output", json!(glasses.name)), ("model", json!(glasses.description))]);
     if !control.wait_connected(Duration::from_secs(10)) {
         bail!("the glasses' control port (169.254.2.1:52999) doesn't answer");
     }
@@ -210,6 +272,7 @@ fn main() -> Result<()> {
         r => bail!("couldn't read the glasses' firmware version: {r:?}"),
     };
     eprintln!("firmware {firmware}");
+    status::set(&[("firmware", json!(firmware))]);
     if !hostrender::firmware_supports_host_render(&firmware) && !args.force_host_render {
         bail!("host render needs glasses firmware 2.1.0 or later (these have {firmware}); --force-host-render to try anyway");
     }
@@ -266,7 +329,13 @@ fn main() -> Result<()> {
             control.set(control::SET_ASPECT, control::ASPECT_16_10);
             glasses = wait_for_glasses_mode(1920, 1200, 60, Duration::from_secs(15))?;
         }
-        if !glasses.runs(1920, 1200, 60.0) {
+        // Always through off and on: a mode change alone (from 90 Hz, say) can leave the glasses reading
+        // the old rate (their log said fps:89 while Hyprland said 60), and host render takes 60 or 72 only.
+        {
+            if !glasses.disabled {
+                hypr::disable(&glasses)?;
+                std::thread::sleep(Duration::from_millis(1500));
+            }
             hypr::set_mode(&glasses, "1920x1200@60")?;
             let end = Instant::now() + Duration::from_secs(8);
             loop {
@@ -287,13 +356,49 @@ fn main() -> Result<()> {
         }
 
         // 5. Follow mode with the stabilizer off (stabilizer first: on the 1S it drops Anchor to Follow).
-        control.set(control::SET_STABILIZER, 0);
-        control.set(control::SET_SPATIAL_MODE, control::FOLLOW);
+        for (what, cmd, v) in [("stabilizer off", control::SET_STABILIZER, 0), ("Follow mode", control::SET_SPATIAL_MODE, control::FOLLOW)] {
+            match control.set(cmd, v) {
+                Some(control::Response::Status(0)) => {}
+                r => eprintln!("the glasses didn't take {what}: {r:?}"),
+            }
+        }
 
-        run(&args, &control, &tracker, tan, &mut state)
+        // 6. Glasses mode: the monitors' workspaces into the glasses, the monitors dark.
+        if args.takeover {
+            let monitors = hypr::monitors()?;
+            let plan = takeover::plan(&monitors, &glasses.name)?;
+            state["takeover"] = plan.clone();
+            save_state(&state);
+            takeover::engage(&plan)?;
+            let dark: Vec<(String, f64)> = takeover::real_monitors(&monitors, &glasses.name).into_iter().map(|m| (m.name, m.scale)).collect();
+            eprintln!("glasses mode: {} into the glasses; {} to return", dark.iter().map(|d| d.0.as_str()).collect::<Vec<_>>().join(", "), cover::ESCAPE_KEYS);
+            cover::start(dark)?;
+        }
+
+        run(args, &control, &tracker, tan, &mut state)
     })();
 
-    // Put everything back.
+    restore(&control, &state);
+    control.stop();
+    eprintln!("done");
+    result
+}
+
+/// Puts back what `state` (the state file: what we found, plus what we turned on) says we changed, then
+/// forgets it.
+fn restore(control: &control::Conn, state: &Value) {
+    status::set(&[("phase", json!("stopping")), ("host_render", json!(false)), ("held", Value::Null), ("fps", Value::Null), ("poses_per_s", Value::Null)]);
+    // Your monitors first: they're what you see while the rest happens.
+    if state.get("takeover").is_some() {
+        eprintln!("putting the monitors back");
+        cover::stop();
+        takeover::release(&state["takeover"]);
+    }
+    if !control.wait_connected(Duration::from_secs(3)) {
+        eprintln!("the glasses don't answer; nothing more to put back on them");
+        let _ = std::fs::remove_file(state_path());
+        return;
+    }
     eprintln!("putting the glasses back");
     if state["netlog"].as_bool() == Some(true) {
         control.transact(netlog::COMMAND, &control::action_body(), Duration::from_secs(3));
@@ -302,24 +407,24 @@ fn main() -> Result<()> {
         control.transact(hostrender::SCENE_MODE, &control::action_body(), Duration::from_secs(3));
         eprintln!("host render off: scene mode 0");
     }
-    if let Some(v) = before["stabilizer"].as_u64() {
+    if let Some(v) = state["stabilizer"].as_u64() {
         control.set(control::SET_STABILIZER, v as u32);
     }
-    if let Some(v) = before["spatial"].as_u64() {
+    if let Some(v) = state["spatial"].as_u64() {
         control.set(control::SET_SPATIAL_MODE, v as u32);
     }
-    let aspect_back = before["aspect"].as_u64().filter(|&a| a as u32 != control::ASPECT_16_10);
+    let aspect_back = state["aspect"].as_u64().filter(|&a| a as u32 != control::ASPECT_16_10);
     if let Some(a) = aspect_back {
         control.set(control::SET_ASPECT, a as u32);
         std::thread::sleep(Duration::from_secs(3));
     }
-    if before["hypr_disabled"].as_bool() == Some(true) {
+    if state["hypr_disabled"].as_bool() == Some(true) {
         if let Ok(Some(g)) = hypr::glasses() {
             if !g.disabled {
                 let _ = hypr::disable(&g);
             }
         }
-    } else if let (Some(mode), Ok(Some(g))) = (before["hypr_mode"].as_str(), hypr::glasses()) {
+    } else if let (Some(mode), Ok(Some(g))) = (state["hypr_mode"].as_str(), hypr::glasses()) {
         if g.mode_string() != mode {
             let (w, rest) = mode.split_once('x').unwrap_or(("0", "0@0"));
             let (h, hz) = rest.split_once('@').unwrap_or(("0", "0"));
@@ -333,9 +438,6 @@ fn main() -> Result<()> {
         }
     }
     let _ = std::fs::remove_file(state_path());
-    control.stop();
-    eprintln!("done");
-    result
 }
 
 fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTracker>, tan: (f64, f64), state: &mut Value) -> Result<()> {
@@ -350,6 +452,7 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
             render::Screen { source: capture::start(m.name.clone(), running.clone()), name: m.name, yaw, pitch }
         })
         .collect();
+    status::set(&[("screens", json!(screens.iter().map(|s| s.name.clone()).collect::<Vec<_>>()))]);
 
     // Head tracking; once host render is on, every sample's pose also goes to the glasses.
     let poses: Arc<OnceLock<Arc<control::Conn>>> = Arc::new(OnceLock::new());
@@ -371,6 +474,7 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
     let buttons = match netlog::firewall_blocks() {
         Some(why) => {
             eprintln!("glasses' buttons off: {why}");
+            status::set(&[("buttons_off", json!(why))]);
             false
         }
         None => {
@@ -384,6 +488,7 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
                 }
                 Err(e) => {
                     eprintln!("glasses' buttons off: can't listen on port {} ({e})", netlog::PORT);
+                    status::set(&[("buttons_off", json!(format!("can't listen on port {} ({e})", netlog::PORT)))]);
                     false
                 }
             }
@@ -391,6 +496,7 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
     };
     let (brightness, tint) = load_levels();
     let mut menu = menu::Menu::new(brightness, tint);
+    status::set(&[("buttons", json!(buttons)), ("brightness", json!(menu.brightness)), ("tint", json!(menu.tint))]);
     // Settings go to the glasses one at a time, off the render loop.
     let (settings_tx, settings_rx) = std::sync::mpsc::channel::<(u16, u32)>();
     {
@@ -408,6 +514,14 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
             .unwrap();
     }
     let mut held: Option<bool> = None;
+    // The glasses sometimes accept scene mode 1 but never read our records (also seen by the Mac app);
+    // asking again (0, then 1: a repeated 1 is ignored) usually gets them there.
+    const SCENE_RETRIES: u32 = 5;
+    let mut scene_retries = 0;
+    let mut scene_retry_at = Instant::now();
+
+    let hypr_events = hypr::events().map_err(|e| eprintln!("no Hyprland events ({e:#}): workspaces Omarchy moves back won't be fixed")).ok();
+    let mut reassert_at: Option<Instant> = None;
 
     let mut r = render::Renderer::new(&glasses.name, &screens)?;
     if r.width != 1920 || r.height != 1200 {
@@ -417,9 +531,61 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
     let mut engaged = false;
     let mut stats_at = Instant::now();
     let mut frames_at_stats = 0;
+    let (mut status_at, mut frames_at_status, mut poses_at_status, mut poses_at_stats) = (Instant::now(), 0, 0u32, 0u32);
     let predict = args.predict_ms / 1000.0;
 
+    // The render loop can block for good inside eglSwapBuffers when the glasses' display goes away
+    // under it; then neither a stop request nor the overlay's close is ever seen. A watchdog puts the
+    // glasses back and ends the process if the loop stalls or doesn't stop when asked.
+    let beat = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        let (beat, done, c) = (beat.clone(), done.clone(), control.clone());
+        std::thread::Builder::new()
+            .name("xr.watchdog".into())
+            .spawn(move || {
+                let mut stop_asked: Option<f64> = None;
+                loop {
+                    std::thread::sleep(Duration::from_millis(500));
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let now = now_s();
+                    if !RUNNING.load(Ordering::Relaxed) {
+                        stop_asked.get_or_insert(now);
+                    }
+                    let last = beat.load(Ordering::Relaxed) as f64 / 1000.0;
+                    let why = if stop_asked.is_some_and(|t| now - t > 4.0) {
+                        Some("the picture didn't stop within 4 s of being asked".to_string())
+                    } else if last > 0.0 && now - last > 5.0 {
+                        Some(format!("the picture stopped for {:.0} s (did the glasses' display go away?)", now - last))
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
+                        eprintln!("{why}: putting the glasses back and quitting");
+                        if let Some(st) = std::fs::read(state_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
+                            restore(&c, &st);
+                        }
+                        status::set(&[("phase", json!("failed")), ("error", json!(why))]);
+                        std::process::exit(1);
+                    }
+                }
+            })
+            .unwrap();
+    }
+
+    // However run() ends, the watchdog stands down (main puts the glasses back).
+    struct StandDown(Arc<AtomicBool>);
+    impl Drop for StandDown {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _stand_down = StandDown(done);
+
     while RUNNING.load(Ordering::Relaxed) {
+        beat.store((now_s() * 1000.0) as u64, Ordering::Relaxed);
         if r.closed() {
             eprintln!("the overlay on the glasses was closed");
             break;
@@ -453,21 +619,49 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
                 if buttons {
                     match c.set(netlog::COMMAND, 1) {
                         Some(control::Response::Status(0)) => eprintln!("the glasses' log is on: buttons work"),
-                        r => eprintln!("the glasses' log didn't turn on ({r:?}): buttons won't work"),
+                        r => {
+                            eprintln!("the glasses' log didn't turn on ({r:?}): buttons won't work");
+                            status::set(&[("buttons", json!(false)), ("buttons_off", json!("the glasses' log didn't turn on"))]);
+                        }
                     }
                 }
                 match c.set(hostrender::SCENE_MODE, 1) {
-                    Some(control::Response::Status(s)) if s != 0 => eprintln!("the glasses refused host render: status {s}"),
-                    None => eprintln!("the glasses didn't answer the host render request"),
+                    Some(control::Response::Status(s)) if s != 0 => {
+                        eprintln!("the glasses refused host render: status {s}");
+                        status::set(&[("phase", json!("running")), ("error", json!(format!("the glasses refused host render (status {s})")))]);
+                    }
+                    None => {
+                        eprintln!("the glasses didn't answer the host render request");
+                        status::set(&[("phase", json!("running")), ("error", json!("the glasses didn't answer the host render request"))]);
+                    }
                     _ => {
                         c.send(&hostrender::late_warp_message());
                         eprintln!("host render on: scene mode 1, glasses mode LSR");
+                        status::set(&[("phase", json!("running")), ("host_render", json!(true))]);
                     }
                 }
             });
             // The remembered levels, so what the menu shows is what the glasses have.
             let _ = settings_tx.send((BRIGHTNESS, menu.brightness));
             let _ = settings_tx.send((TINT, menu.tint));
+        }
+
+        // Omarchy puts workspaces back on their own monitors when a monitor comes or goes; in glasses mode
+        // they belong on the twins. Once things settle (0.8 s after the last such event), move them over.
+        if let (Some(ev), Some(plan)) = (&hypr_events, state.get("takeover")) {
+            while let Ok((name, _)) = ev.try_recv() {
+                if name.starts_with("monitoradded") || name.starts_with("monitorremoved") || name == "moveworkspace" || name == "moveworkspacev2" {
+                    reassert_at = Some(Instant::now() + Duration::from_millis(800));
+                }
+            }
+            if reassert_at.is_some_and(|t| Instant::now() > t) {
+                reassert_at = None;
+                match takeover::move_over(plan) {
+                    Ok(0) => {}
+                    Ok(n) => eprintln!("moved {n} workspace(s) back into the glasses"),
+                    Err(e) => eprintln!("couldn't move workspaces back into the glasses: {e:#}"),
+                }
+            }
         }
 
         // Button presses from the glasses' log.
@@ -489,16 +683,34 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
                             }
                         }
                         save_levels(menu.brightness, menu.tint);
+                        status::set(&[("brightness", json!(menu.brightness)), ("tint", json!(menu.tint))]);
                     }
                 }
                 netlog::Event::Held(h, line) => {
                     if held != Some(h) {
                         held = Some(h);
+                        status::set(&[("held", json!(h))]);
+                        if h && scene_retries > 0 {
+                            eprintln!("host render took after asking again {scene_retries} time(s)");
+                        }
                         if h {
                             eprintln!("the glasses are holding the picture (scene 1, our tracker)");
                         } else {
                             eprintln!("the glasses are NOT holding the picture: {line}");
                         }
+                    }
+                    if !h && engaged && scene_retries < SCENE_RETRIES && scene_retry_at.elapsed() > Duration::from_secs(8) {
+                        scene_retries += 1;
+                        scene_retry_at = Instant::now();
+                        eprintln!("host render didn't take; asking again ({scene_retries}/{SCENE_RETRIES})");
+                        let c = control.clone();
+                        std::thread::spawn(move || {
+                            c.transact(hostrender::SCENE_MODE, &control::action_body(), Duration::from_secs(3));
+                            std::thread::sleep(Duration::from_millis(500));
+                            if let Some(control::Response::Status(0)) = c.set(hostrender::SCENE_MODE, 1) {
+                                c.send(&hostrender::late_warp_message());
+                            }
+                        });
                     }
                 }
             }
@@ -518,13 +730,26 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
             eprintln!("frame record check: {}", if ok { "decodes exactly" } else { "FAILED: the glasses can't read it" });
         }
 
+        if status_at.elapsed() > Duration::from_secs(2) {
+            let secs = status_at.elapsed().as_secs_f64();
+            let mut fields = vec![("fps", json!(((r.frame - frames_at_status) as f64 / secs).round()))];
+            if let Some(p) = poses.get() {
+                fields.push(("poses_per_s", json!((p.sent.load(Ordering::Relaxed).wrapping_sub(poses_at_status) as f64 / secs).round())));
+                poses_at_status = p.sent.load(Ordering::Relaxed);
+            }
+            status::set(&fields);
+            status_at = Instant::now();
+            frames_at_status = r.frame;
+        }
         if stats_at.elapsed() > Duration::from_secs(5) {
             let secs = stats_at.elapsed().as_secs_f64();
             let fps = (r.frame - frames_at_stats) as f64 / secs;
             let (samples, measured, bias) = tracker.stats();
             let mut line = format!("{fps:.0} fps, {samples} IMU samples, gyro bias {} ({:.3} {:.3} {:.3} °/s)", if measured { "measured" } else { "not yet measured" }, bias.x, bias.y, bias.z);
             if let Some(p) = poses.get() {
-                let sent = p.sent.swap(0, Ordering::Relaxed);
+                let total = p.sent.load(Ordering::Relaxed);
+                let sent = total.wrapping_sub(poses_at_stats);
+                poses_at_stats = total;
                 let dropped = p.dropped.swap(0, Ordering::Relaxed);
                 line += &format!(", {:.0} poses/s ({dropped} not sent)", sent as f64 / secs);
             }
@@ -546,6 +771,28 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
 /// frame record checked; nothing is sent anywhere).
 fn preview(args: &Args, output: &str) -> Result<()> {
     let running = Arc::new(AtomicBool::new(true));
+    // With --takeover: glasses mode as for real, with `output` standing in for the glasses.
+    let plan = if args.takeover_preview {
+        let monitors = hypr::monitors()?;
+        let plan = takeover::plan(&monitors, output)?;
+        save_state(&json!({ "takeover": plan }));
+        takeover::engage(&plan)?;
+        cover::start(takeover::real_monitors(&monitors, output).into_iter().map(|m| (m.name, m.scale)).collect())?;
+        Some(plan)
+    } else {
+        None
+    };
+    let result = preview_draw(args, output, &running);
+    running.store(false, Ordering::Relaxed);
+    if let Some(plan) = plan {
+        cover::stop();
+        takeover::release(&plan);
+        let _ = std::fs::remove_file(state_path());
+    }
+    result
+}
+
+fn preview_draw(args: &Args, output: &str, running: &Arc<AtomicBool>) -> Result<()> {
     let monitors: Vec<_> = hypr::monitors()?.into_iter().filter(|m| m.name != output).collect();
     let screens: Vec<render::Screen> = layout(&monitors, args.center.as_deref(), args.width_deg)?
         .into_iter()
@@ -573,7 +820,6 @@ fn preview(args: &Args, output: &str) -> Result<()> {
             eprintln!("frame {}: record {}; captured frames: {}", r.frame, if hostrender::decode(&got).is_some() { "decodes" } else { "does NOT decode" }, caps.join(", "));
         }
     }
-    running.store(false, Ordering::Relaxed);
     Ok(())
 }
 

@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "therion.xr-warp",
+  "name": "xr-warp",
+  "version": "1.0.0",
+  "author": "therion",
+  "license": "MIT",
+  "description": "XREAL glasses status for xr-warp (monitors held still in the glasses): running, holding the picture, frame rate, buttons; start, stop and recenter.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "xr-warp",
+    "description": "A glasses icon while XREAL glasses are plugged in or xr-warp runs, and a panel with its status.",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "command": "xr-warp",
+      "pollIntervalSec": 3,
+      "hideWhenUnplugged": true
+    },
+    "schema": [
+      {
+        "key": "command",
+        "type": "string",
+        "label": "xr-warp program",
+        "defaultValue": "xr-warp"
+      },
+      {
+        "key": "pollIntervalSec",
+        "type": "integer",
+        "label": "Check for the glasses every (seconds)",
+        "min": 1,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 3
+      },
+      {
+        "key": "hideWhenUnplugged",
+        "type": "boolean",
+        "label": "Hide while the glasses are unplugged",
+        "defaultValue": true
+      }
+    ]
+  }
+}

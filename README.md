@@ -25,6 +25,16 @@ target/release/xr-warp --help
 It switches the glasses to 16:10, 1920x1200@60 at scale 1, Follow mode, stabilizer off, and puts all of
 that back on exit (or on the next start, if a run died: `~/.local/state/xr-warp/before.json`).
 
+**Glasses mode.** While it runs, your monitors go dark (black, a small glasses glyph and the way back) and
+everything on them moves into the glasses: each monitor gets a virtual twin (`XR-DP-7`, a headless
+Hyprland monitor of the same size, placed as on your desk) and its workspaces move there, so tiling and
+every Super binding work as before. The cursor stays in the glasses. `--no-takeover` shows the monitors
+as they are instead.
+
+**Super + Alt + Esc** (`xr-warp --stop`) leaves: it stops xr-warp, which puts everything back; if xr-warp
+isn't running (it died), it puts back what it left. `xr-warp --restore` does only the latter. If the
+glasses' display goes away, a watchdog does the same and quits. Where this is going: `docs/plan.md`.
+
 ## Glasses buttons
 
 In host render the firmware sees presses but won't act on them, so xr-warp does (as the Mac app):
@@ -52,6 +62,24 @@ are holding the picture.
 `--preview OUTPUT` runs without glasses: it draws on that Hyprland output with the head swaying, for
 checking capture and rendering.
 
+## Omarchy bar
+
+`omarchy/therion.xr-warp` is an Omarchy shell plugin: a glasses icon in the top bar while the glasses are
+plugged in (dim: xr-warp off; lit: screens held still; red: the glasses refused host render, say they
+aren't holding the picture, or the last run failed). Left click opens a panel with the run's status
+(screens, frame rate, poses/s, brightness, transparency, buttons, firmware, uptime), a switch to start or
+stop xr-warp, Recenter and the log; right click recenters (or starts xr-warp).
+
+```sh
+cp -r omarchy/therion.xr-warp ~/.config/omarchy/plugins/
+ln -sf "$PWD/target/release/xr-warp" ~/.local/bin/xr-warp
+omarchy bar put therion.xr-warp --section right
+```
+
+It reads `$XDG_RUNTIME_DIR/xr-warp/status.json`, which xr-warp rewrites as it goes and removes on a clean
+exit (a failed run leaves `phase: "failed"` and the error). Started from the bar, xr-warp's output goes to
+`~/.cache/xr-warp/run.log`. Also over IPC: `omarchy-shell therion.xr-warp start|stop|recenter|status`.
+
 ## Files
 
 | | |
@@ -65,3 +93,7 @@ checking capture and rendering.
 | `src/hypr.rs` | Hyprland instance, monitors, modes |
 | `src/netlog.rs` | The glasses' own log: firewall check, button gestures, "holding the picture" status |
 | `src/menu.rs` | Button rules, remembered levels, the menu panel |
+| `src/status.rs` | Status file for the Omarchy bar plugin |
+| `src/takeover.rs` | Glasses mode: virtual twins, workspaces moved over and back |
+| `src/cover.rs` | The dark monitors' cover |
+| `omarchy/therion.xr-warp/` | The bar plugin (QML; `node test/model.test.js` tests its logic) |

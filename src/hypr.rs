@@ -138,3 +138,80 @@ fn eval(lua: &str) -> Result<()> {
     }
     Ok(())
 }
+
+/// A headless monitor (`name`) at `mode`, `scale` and layout position (x, y).
+pub fn create_headless(name: &str, mode: &str, scale: f64, x: i32, y: i32) -> Result<()> {
+    if !monitors()?.iter().any(|m| m.name == name) {
+        let out = hyprctl(None, &["output", "create", "headless", name])?;
+        if !out.trim().eq_ignore_ascii_case("ok") {
+            bail!("couldn't make the headless monitor {name}: {}", out.trim());
+        }
+    }
+    eval(&format!(r#"hl.monitor({{ output = "{name}", disabled = false, mode = "{mode}", position = "{x}x{y}", scale = {scale} }})"#))
+}
+
+pub fn remove_output(name: &str) -> Result<()> {
+    hyprctl(None, &["output", "remove", name])?;
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct Workspace {
+    pub id: i64,
+    pub monitor: String,
+}
+
+pub fn workspaces() -> Result<Vec<Workspace>> {
+    let v: Value = serde_json::from_str(&hyprctl(None, &["-j", "workspaces"])?).context("hyprctl workspaces output")?;
+    Ok(v.as_array()
+        .context("hyprctl workspaces: not a list")?
+        .iter()
+        .map(|w| Workspace {
+            id: w["id"].as_i64().unwrap_or(0),
+            monitor: w["monitor"].as_str().unwrap_or_default().into(),
+        })
+        .collect())
+}
+
+/// The workspace each monitor shows.
+pub fn active_workspaces() -> Result<std::collections::HashMap<String, i64>> {
+    let v: Value = serde_json::from_str(&hyprctl(None, &["-j", "monitors", "all"])?).context("hyprctl monitors output")?;
+    Ok(v.as_array()
+        .context("hyprctl monitors: not a list")?
+        .iter()
+        .filter_map(|m| Some((m["name"].as_str()?.to_string(), m["activeWorkspace"]["id"].as_i64()?)))
+        .collect())
+}
+
+pub fn move_workspace(id: i64, monitor: &str) -> Result<()> {
+    eval(&format!(r#"hl.dispatch(hl.dsp.workspace.move({{ workspace = "{id}", monitor = "{monitor}" }}))"#))
+}
+
+/// Shows workspace `id` (on whichever monitor it is).
+pub fn show_workspace(id: i64) -> Result<()> {
+    eval(&format!(r#"hl.dispatch(hl.dsp.focus({{ workspace = "{id}" }}))"#))
+}
+
+pub fn warp_cursor(x: i32, y: i32) -> Result<()> {
+    eval(&format!(r#"hl.dispatch(hl.dsp.cursor.move({{ x = {x}, y = {y} }}))"#))
+}
+
+/// Hyprland's event socket (`.socket2.sock`): one `(event, data)` per line, on a thread, until the
+/// receiver goes away.
+pub fn events() -> Result<std::sync::mpsc::Receiver<(String, String)>> {
+    use std::io::BufRead;
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").context("no HYPRLAND_INSTANCE_SIGNATURE")?;
+    let dir = std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::getuid() }));
+    let sock = std::os::unix::net::UnixStream::connect(format!("{dir}/hypr/{sig}/.socket2.sock")).context("Hyprland's event socket")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("xr.hypr-events".into()).spawn(move || {
+        for line in std::io::BufReader::new(sock).lines().map_while(Result::ok) {
+            if let Some((ev, data)) = line.split_once(">>") {
+                if tx.send((ev.to_string(), data.to_string())).is_err() {
+                    break;
+                }
+            }
+        }
+    })?;
+    Ok(rx)
+}
