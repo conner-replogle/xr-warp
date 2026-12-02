@@ -11,6 +11,8 @@ mod control;
 mod hostrender;
 mod hypr;
 mod imu;
+mod menu;
+mod netlog;
 mod render;
 mod tracker;
 
@@ -20,6 +22,10 @@ use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Brightness 0–9 and tint 0 (lightest)–2: both work in host render, neither can be read back.
+const BRIGHTNESS: u16 = 0x271C;
+const TINT: u16 = 0x2727;
 
 static RUNNING: AtomicBool = AtomicBool::new(true);
 static RECENTER: AtomicBool = AtomicBool::new(false);
@@ -101,6 +107,31 @@ fn save_state(v: &Value) {
     let _ = std::fs::write(&p, serde_json::to_vec_pretty(v).unwrap());
 }
 
+/// Brightness and tint, remembered because the glasses don't report them (defaults 6 and 1).
+fn settings_path() -> std::path::PathBuf {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(Into::into)
+        .unwrap_or_else(|| std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".config"));
+    base.join("xr-warp/settings.json")
+}
+
+fn load_levels() -> (u32, u32) {
+    let v: Value = std::fs::read(settings_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
+    (v["brightness"].as_u64().unwrap_or(6) as u32, v["tint"].as_u64().unwrap_or(1) as u32)
+}
+
+fn save_levels(brightness: u32, tint: u32) {
+    let p = settings_path();
+    let _ = std::fs::create_dir_all(p.parent().unwrap());
+    let _ = std::fs::write(&p, serde_json::to_vec_pretty(&json!({ "brightness": brightness, "tint": tint })).unwrap());
+}
+
+/// Where the head points, degrees (yaw right +, pitch up +).
+fn gaze(q: DQuat) -> (f64, f64) {
+    let f = q * glam::DVec3::NEG_Z;
+    (f.x.atan2(-f.z).to_degrees(), f.y.clamp(-1.0, 1.0).asin().to_degrees())
+}
+
 fn wait_for_glasses_mode(w: u32, h: u32, hz: u32, timeout: Duration) -> Result<hypr::Monitor> {
     let end = Instant::now() + timeout;
     loop {
@@ -159,7 +190,10 @@ fn main() -> Result<()> {
     let earlier: Option<Value> = std::fs::read(state_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
     if let Some(e) = &earlier {
         eprintln!("an earlier run didn't finish: undoing it ({})", state_path().display());
-        if e["host_render"].as_bool() == Some(true) && control.wait_connected(Duration::from_secs(10)) {
+        if (e["host_render"].as_bool() == Some(true) || e["netlog"].as_bool() == Some(true)) && control.wait_connected(Duration::from_secs(10)) {
+            if e["netlog"].as_bool() == Some(true) {
+                control.transact(netlog::COMMAND, &control::action_body(), Duration::from_secs(3));
+            }
             control.transact(hostrender::SCENE_MODE, &control::action_body(), Duration::from_secs(3));
         }
     }
@@ -261,6 +295,9 @@ fn main() -> Result<()> {
 
     // Put everything back.
     eprintln!("putting the glasses back");
+    if state["netlog"].as_bool() == Some(true) {
+        control.transact(netlog::COMMAND, &control::action_body(), Duration::from_secs(3));
+    }
     if state["host_render"].as_bool() == Some(true) {
         control.transact(hostrender::SCENE_MODE, &control::action_body(), Duration::from_secs(3));
         eprintln!("host render off: scene mode 0");
@@ -329,6 +366,49 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
         });
     }
 
+    // Buttons: from the glasses' own log, when the firewall lets it through.
+    let (events_tx, events) = std::sync::mpsc::channel();
+    let buttons = match netlog::firewall_blocks() {
+        Some(why) => {
+            eprintln!("glasses' buttons off: {why}");
+            false
+        }
+        None => {
+            let dir = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".cache/xr-warp");
+            let _ = std::fs::create_dir_all(&dir);
+            let path = dir.join(format!("glasses-log-{}.txt", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()));
+            match netlog::listen(path.clone(), events_tx) {
+                Ok(()) => {
+                    eprintln!("the glasses' own log: {}", path.display());
+                    true
+                }
+                Err(e) => {
+                    eprintln!("glasses' buttons off: can't listen on port {} ({e})", netlog::PORT);
+                    false
+                }
+            }
+        }
+    };
+    let (brightness, tint) = load_levels();
+    let mut menu = menu::Menu::new(brightness, tint);
+    // Settings go to the glasses one at a time, off the render loop.
+    let (settings_tx, settings_rx) = std::sync::mpsc::channel::<(u16, u32)>();
+    {
+        let c = control.clone();
+        std::thread::Builder::new()
+            .name("xr.settings".into())
+            .spawn(move || {
+                for (cmd, v) in settings_rx {
+                    match c.set(cmd, v) {
+                        Some(control::Response::Status(0)) => {}
+                        r => eprintln!("setting 0x{cmd:04X} to {v}: {r:?}"),
+                    }
+                }
+            })
+            .unwrap();
+    }
+    let mut held: Option<bool> = None;
+
     let mut r = render::Renderer::new(&glasses.name, &screens)?;
     if r.width != 1920 || r.height != 1200 {
         eprintln!("warning: drawing {}x{}, host render expects 1920x1200", r.width, r.height);
@@ -364,15 +444,64 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
                     }
                 })
                 .unwrap();
+            if buttons {
+                state["netlog"] = json!(true);
+                save_state(state);
+            }
             let c = control.clone();
-            std::thread::spawn(move || match c.set(hostrender::SCENE_MODE, 1) {
-                Some(control::Response::Status(s)) if s != 0 => eprintln!("the glasses refused host render: status {s}"),
-                None => eprintln!("the glasses didn't answer the host render request"),
-                _ => {
-                    c.send(&hostrender::late_warp_message());
-                    eprintln!("host render on: scene mode 1, glasses mode LSR");
+            std::thread::spawn(move || {
+                if buttons {
+                    match c.set(netlog::COMMAND, 1) {
+                        Some(control::Response::Status(0)) => eprintln!("the glasses' log is on: buttons work"),
+                        r => eprintln!("the glasses' log didn't turn on ({r:?}): buttons won't work"),
+                    }
+                }
+                match c.set(hostrender::SCENE_MODE, 1) {
+                    Some(control::Response::Status(s)) if s != 0 => eprintln!("the glasses refused host render: status {s}"),
+                    None => eprintln!("the glasses didn't answer the host render request"),
+                    _ => {
+                        c.send(&hostrender::late_warp_message());
+                        eprintln!("host render on: scene mode 1, glasses mode LSR");
+                    }
                 }
             });
+            // The remembered levels, so what the menu shows is what the glasses have.
+            let _ = settings_tx.send((BRIGHTNESS, menu.brightness));
+            let _ = settings_tx.send((TINT, menu.tint));
+        }
+
+        // Button presses from the glasses' log.
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                netlog::Event::Key { key, event } => {
+                    let (q, _) = tracker.latest();
+                    for a in menu.key(key, event, gaze(q)) {
+                        match a {
+                            menu::Action::SetBrightness(b) => {
+                                let _ = settings_tx.send((BRIGHTNESS, b));
+                            }
+                            menu::Action::SetTint(t) => {
+                                let _ = settings_tx.send((TINT, t));
+                            }
+                            menu::Action::Recenter => {
+                                tracker.recenter();
+                                eprintln!("recentered (main button)");
+                            }
+                        }
+                        save_levels(menu.brightness, menu.tint);
+                    }
+                }
+                netlog::Event::Held(h, line) => {
+                    if held != Some(h) {
+                        held = Some(h);
+                        if h {
+                            eprintln!("the glasses are holding the picture (scene 1, our tracker)");
+                        } else {
+                            eprintln!("the glasses are NOT holding the picture: {line}");
+                        }
+                    }
+                }
+            }
         }
 
         // Late latch: the freshest pose, predicted a little ahead; the record names our pose stream only
@@ -383,7 +512,7 @@ fn run(args: &Args, control: &Arc<control::Conn>, tracker: &Arc<tracker::HeadTra
         let record = hostrender::record_row(q, tan.0 as f32, tan.1 as f32, r.frame, named, r.width as usize);
         let check = r.frame % 600 == 10;
         // Always drawn from our pose (as the Mac app); without the stream the glasses show it as drawn.
-        if let Some(px) = r.draw(&screens, head, tan, record.as_deref(), check)? {
+        if let Some(px) = r.draw(&screens, menu.panel(), head, tan, record.as_deref(), check)? {
             let got: Vec<u8> = px.chunks(4).map(|p| (p[0] > 127) as u8).collect();
             let ok = hostrender::decode(&got).is_some() && record.as_ref().is_some_and(|rec| rec.chunks(4).map(|p| (p[0] > 127) as u8).eq(got.iter().copied()));
             eprintln!("frame record check: {}", if ok { "decodes exactly" } else { "FAILED: the glasses can't read it" });
@@ -426,12 +555,19 @@ fn preview(args: &Args, output: &str) -> Result<()> {
         })
         .collect();
     let mut r = render::Renderer::new(output, &screens)?;
+    let mut menu = menu::Menu::new(4, 1);
     let tan = (hostrender::DEFAULT_TAN_X, hostrender::DEFAULT_TAN_X * 1200.0 / 1920.0);
     while RUNNING.load(Ordering::Relaxed) && !r.closed() {
         let t = now_s();
         let head = DQuat::from_axis_angle(glam::DVec3::Y, (15f64).to_radians() * (t * 0.5).sin());
+        // Every 5 s a simulated brightness press (opens the menu where the head points), then one step up.
+        if r.frame % 300 == 60 {
+            menu.key(menu::KEY_UP, menu::CLICK, gaze(head));
+        } else if r.frame % 300 == 120 {
+            menu.key(menu::KEY_UP, menu::CLICK, gaze(head));
+        }
         let record = hostrender::record_row(quat4(head), tan.0 as f32, tan.1 as f32, r.frame, true, r.width as usize);
-        if let Some(px) = r.draw(&screens, head, tan, record.as_deref(), r.frame % 120 == 10)? {
+        if let Some(px) = r.draw(&screens, menu.panel(), head, tan, record.as_deref(), r.frame % 120 == 10)? {
             let got: Vec<u8> = px.chunks(4).map(|p| (p[0] > 127) as u8).collect();
             let caps: Vec<String> = screens.iter().map(|s| format!("{} {}", s.name, s.source.lock().unwrap().frames)).collect();
             eprintln!("frame {}: record {}; captured frames: {}", r.frame, if hostrender::decode(&got).is_some() { "decodes" } else { "does NOT decode" }, caps.join(", "));

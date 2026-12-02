@@ -4,6 +4,7 @@
 //! What the Mac app's `SpaceView` does, minus everything but the screens.
 
 use crate::capture::{Dmabuf, Shared};
+use crate::menu::Panel;
 use std::collections::HashMap;
 use crate::hostrender;
 use anyhow::{bail, Context, Result};
@@ -163,6 +164,12 @@ pub struct Renderer {
     pub height: u32,
     screens: Vec<GpuScreen>,
     image_target: Option<ImageTargetFn>,
+    /// The menu: vertex array + buffer, mipmapped texture, and the panel version they hold.
+    panel_vao: glow::VertexArray,
+    panel_vbo: glow::Buffer,
+    panel_tex: glow::Texture,
+    panel_count: i32,
+    panel_version: Option<u64>,
     pub frame: u64,
 }
 
@@ -175,13 +182,13 @@ fn direction(yaw_deg: f64, pitch_deg: f64) -> DVec3 {
 }
 
 /// A patch of the sphere around the viewer spanning the screen's angles: triangles of (x y z u v).
-fn mesh(s: &Screen) -> Vec<f32> {
+fn mesh(yaw_range: (f64, f64), pitch_range: (f64, f64)) -> Vec<f32> {
     const NX: usize = 48;
     const NY: usize = 27;
     let vert = |i: usize, j: usize| -> [f32; 5] {
         let (u, v) = (i as f64 / NX as f64, j as f64 / NY as f64);
-        let yaw = s.yaw.0 + (s.yaw.1 - s.yaw.0) * u;
-        let pitch = s.pitch.1 - (s.pitch.1 - s.pitch.0) * v;
+        let yaw = yaw_range.0 + (yaw_range.1 - yaw_range.0) * u;
+        let pitch = pitch_range.1 - (pitch_range.1 - pitch_range.0) * v;
         let p = direction(yaw, pitch) * DISTANCE;
         [p.x as f32, p.y as f32, p.z as f32, u as f32, v as f32]
     };
@@ -267,7 +274,7 @@ impl Renderer {
 
             let mut gpu = vec![];
             for s in screens {
-                let m = mesh(s);
+                let m = mesh(s.yaw, s.pitch);
                 let vao = gl.create_vertex_array().map_err(anyhow::Error::msg)?;
                 gl.bind_vertex_array(Some(vao));
                 let vbo = gl.create_buffer().map_err(anyhow::Error::msg)?;
@@ -301,6 +308,23 @@ impl Renderer {
             if gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
                 bail!("multisampled framebuffer incomplete");
             }
+            // The menu panel's buffers (filled when it opens).
+            let panel_vao = gl.create_vertex_array().map_err(anyhow::Error::msg)?;
+            gl.bind_vertex_array(Some(panel_vao));
+            let panel_vbo = gl.create_buffer().map_err(anyhow::Error::msg)?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(panel_vbo));
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 3, glow::FLOAT, false, 20, 0);
+            gl.enable_vertex_attrib_array(1);
+            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 20, 12);
+            let panel_tex = gl.create_texture().map_err(anyhow::Error::msg)?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(panel_tex));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE as i32);
+            gl.bind_vertex_array(None);
+
             // A single-sample copy of the same format to resolve into (a resolve blit can't change format,
             // and the window's buffer has no alpha), then copied to the window.
             let resolve_tex = gl.create_texture().map_err(anyhow::Error::msg)?;
@@ -346,6 +370,11 @@ impl Renderer {
                 height,
                 screens: gpu,
                 image_target,
+                panel_vao,
+                panel_vbo,
+                panel_tex,
+                panel_count: 0,
+                panel_version: None,
                 frame: 0,
             })
         }
@@ -359,7 +388,7 @@ impl Renderer {
     /// Draws one frame from `head` (head -> world) with the picture spanning `tan` (half-angle tangents),
     /// stamps the record (`record` is the RGBA row, `width` wide), and presents it (waits for vsync).
     /// Returns the top row read back when `read_back` (to check the record decodes).
-    pub fn draw(&mut self, screens: &[Screen], head: DQuat, tan: (f64, f64), record: Option<&[u8]>, read_back: bool) -> Result<Option<Vec<u8>>> {
+    pub fn draw(&mut self, screens: &[Screen], panel: Option<&Panel>, head: DQuat, tan: (f64, f64), record: Option<&[u8]>, read_back: bool) -> Result<Option<Vec<u8>>> {
         let gl = &self.gl;
         let (w, h) = (self.width as i32, self.height as i32);
         unsafe {
@@ -439,6 +468,23 @@ impl Renderer {
                 gl.bind_texture(glow::TEXTURE_2D, Some(g.tex));
                 gl.bind_vertex_array(Some(g.vao));
                 gl.draw_arrays(glow::TRIANGLES, 0, g.count);
+            }
+            // The menu, over the screens.
+            if let Some(p) = panel {
+                if self.panel_version != Some(p.version) {
+                    self.panel_version = Some(p.version);
+                    let m = mesh(p.yaw, p.pitch);
+                    self.panel_count = (m.len() / 5) as i32;
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.panel_vbo));
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck(&m), glow::DYNAMIC_DRAW);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(self.panel_tex));
+                    gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA8 as i32, p.width as i32, p.height as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(&p.rgba)));
+                    gl.generate_mipmap(glow::TEXTURE_2D);
+                }
+                gl.uniform_1_i32(Some(&self.u_mode), 1);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.panel_tex));
+                gl.bind_vertex_array(Some(self.panel_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, self.panel_count);
             }
             // Resolve into the window's buffer.
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.msaa_fbo));

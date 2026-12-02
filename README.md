@@ -25,6 +25,30 @@ target/release/xr-warp --help
 It switches the glasses to 16:10, 1920x1200@60 at scale 1, Follow mode, stabilizer off, and puts all of
 that back on exit (or on the next start, if a run died: `~/.local/state/xr-warp/before.json`).
 
+## Glasses buttons
+
+In host render the firmware sees presses but won't act on them, so xr-warp does (as the Mac app):
+
+| Button | What |
+|---|---|
+| Brightness up / down | First press opens a menu in front of you; then they step the highlighted setting |
+| Main button, click (menu open) | Switch between Brightness (0–9) and Transparency (3 tint levels; up = lighter) |
+| Main button, long press | Recenter |
+
+The menu closes 3 s after the last press. The glasses don't report either level, so they're remembered in
+`~/.config/xr-warp/settings.json` (defaults 6 and 1) and applied at start.
+
+Presses are read from the glasses' own log (control 0x2828; they connect back to port 51989). A firewall
+that drops that connection hangs the glasses' control port until a replug, so xr-warp only turns the log on
+when ufw is off or allows it on the glasses' interface:
+
+```sh
+sudo ufw allow in on eth1 proto tcp from 169.254.0.0/16 to any port 51989
+```
+
+The log is kept in `~/.cache/xr-warp/glasses-log-*.txt`, and xr-warp reports whether the glasses say they
+are holding the picture.
+
 `--preview OUTPUT` runs without glasses: it draws on that Hyprland output with the head swaying, for
 checking capture and rendering.
 
@@ -39,5 +63,5 @@ checking capture and rendering.
 | `src/capture.rs` | Monitor capture (ext-image-copy-capture): zero copy into GBM dmabufs, shared memory as a fallback |
 | `src/render.rs` | Overlay on the glasses' monitor, EGL/GLES, dmabuf import + GPU copy into mipmapped textures, record stamp |
 | `src/hypr.rs` | Hyprland instance, monitors, modes |
-
-The glasses' own log (0x2828) is never turned on: with ufw it hangs their control port.
+| `src/netlog.rs` | The glasses' own log: firewall check, button gestures, "holding the picture" status |
+| `src/menu.rs` | Button rules, remembered levels, the menu panel |
