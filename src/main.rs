@@ -537,6 +537,7 @@ fn glasses_main(args: &Args) -> Result<()> {
             "aspect": control.get(control::GET_ASPECT).and_then(|r| r.number()),
             "spatial": control.get(control::GET_SPATIAL_MODE).and_then(|r| r.number()),
             "stabilizer": control.get(control::GET_STABILIZER).and_then(|r| r.number()),
+            "screen_size": control.get_float(control::GET_SCREEN_SIZE),
             "lease": glasses.name,
             "host_render": false,
         }),
@@ -544,6 +545,7 @@ fn glasses_main(args: &Args) -> Result<()> {
             "aspect": control.get(control::GET_ASPECT).and_then(|r| r.number()),
             "spatial": control.get(control::GET_SPATIAL_MODE).and_then(|r| r.number()),
             "stabilizer": control.get(control::GET_STABILIZER).and_then(|r| r.number()),
+            "screen_size": control.get_float(control::GET_SCREEN_SIZE),
             "hypr_mode": glasses.mode_string(),
             "hypr_pos": format!("{}x{}", glasses.x, glasses.y),
             "hypr_disabled": glasses.disabled,
@@ -610,6 +612,20 @@ fn glasses_main(args: &Args) -> Result<()> {
                 Some(control::Response::Status(0)) => {}
                 r => eprintln!("the glasses didn't take {what}: {r:?}"),
             }
+        }
+        // A picture size big enough that the glasses read the whole frame (and so our records).
+        match control.get_float(control::GET_SCREEN_SIZE) {
+            Some(size) if size < control::SCREEN_SIZE_FOR_HOST_RENDER => {
+                match control.set_float(control::SET_SCREEN_SIZE, control::SCREEN_SIZE_FOR_HOST_RENDER) {
+                    Some(control::Response::Status(0)) => eprintln!(
+                        "the glasses' own picture size {size:.2} -> {:.2}: smaller, they can't read the records",
+                        control::SCREEN_SIZE_FOR_HOST_RENDER
+                    ),
+                    r => eprintln!("the glasses didn't take picture size {:.2}: {r:?}", control::SCREEN_SIZE_FOR_HOST_RENDER),
+                }
+            }
+            Some(_) => {}
+            None => eprintln!("the glasses didn't say their picture size"),
         }
 
         // 6. Glasses mode: the monitors' workspaces into the glasses, the monitors dark.
@@ -687,6 +703,11 @@ fn restore(control: &control::Conn, state: &Value, wait: Duration) {
     }
     if let Some(v) = state["spatial"].as_u64() {
         answered &= control.set(control::SET_SPATIAL_MODE, v as u32).is_some();
+    }
+    if let Some(v) = state["screen_size"].as_f64() {
+        if control.get_float(control::GET_SCREEN_SIZE).is_some_and(|now| (now as f64 - v).abs() > 1e-3) {
+            answered &= control.set_float(control::SET_SCREEN_SIZE, v as f32).is_some();
+        }
     }
     let aspect_back = state["aspect"].as_u64().filter(|&a| a as u32 != control::ASPECT_16_10);
     if let Some(a) = aspect_back {

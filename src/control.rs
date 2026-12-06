@@ -30,6 +30,13 @@ pub const GET_STABILIZER: u16 = 0x28A6;
 pub const SET_STABILIZER: u16 = 0x28A7;
 
 pub const ASPECT_16_10: u32 = 4;
+/// The glasses' own picture size (a float FOV factor). Below about 1 their compositor reads a
+/// scaled-down part of the frame (`src` 1560x952 at 0.8, against 1920x1198 at 1.0 or more) where the
+/// host render records don't decode: scene mode 1 never takes, or drops back to 0 at once.
+pub const GET_SCREEN_SIZE: u16 = 0x289D;
+pub const SET_SCREEN_SIZE: u16 = 0x289E;
+/// The smallest picture size at which the records decode.
+pub const SCREEN_SIZE_FOR_HOST_RENDER: f32 = 1.0;
 pub const FOLLOW: u32 = 1;
 
 pub fn encode(command: u16, tx: u32, body: &[u8]) -> Vec<u8> {
@@ -405,6 +412,20 @@ impl Conn {
         self.transact(command, &set_body(value), Duration::from_secs(3)).map(|b| parse_response(&b))
     }
 
+    /// A float setting (`{1: fixed32}`).
+    pub fn set_float(&self, command: u16, value: f32) -> Option<Response> {
+        let mut body = vec![0x1A, 0x05, 0x0D];
+        body.extend_from_slice(&value.to_le_bytes());
+        self.transact(command, &body, Duration::from_secs(3)).map(|b| parse_response(&b))
+    }
+
+    pub fn get_float(&self, command: u16) -> Option<f32> {
+        match self.get(command)? {
+            Response::Float(f) => Some(f),
+            Response::Status(0) => Some(0.0), // 0.0 is left out of the reply
+            _ => None,
+        }
+    }
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::Relaxed);
