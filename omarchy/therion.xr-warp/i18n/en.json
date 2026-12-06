@@ -12,7 +12,6 @@
   "tooltip.ready": "%1 · right-click to start xr-warp",
   "toggle.start": "Start xr-warp",
   "toggle.stop": "Stop xr-warp and put the glasses back",
-  "row.output": "Display",
   "row.firmware": "Firmware",
   "row.screens": "Screens",
   "row.frames": "Frames",

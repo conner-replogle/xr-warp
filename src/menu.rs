@@ -7,6 +7,7 @@
 //! press. The glasses don't report brightness or tint, so both are remembered here.
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // Net log key_type / key_event
@@ -40,13 +41,12 @@ pub enum Action {
 
 /// The menu's picture and where it hangs (degrees; yaw right +, pitch up +).
 pub struct Panel {
-    pub rgba: Vec<u8>,
+    pub key: String,
+    pub rgba: Arc<Vec<u8>>,
     pub width: u32,
     pub height: u32,
     pub yaw: (f64, f64),
     pub pitch: (f64, f64),
-    /// Changes whenever the picture or the place does.
-    pub version: u64,
 }
 
 pub struct Menu {
@@ -146,12 +146,12 @@ impl Menu {
             let half_w = WIDTH_DEG / 2.0;
             let half_h = WIDTH_DEG * PANEL_H as f64 / PANEL_W as f64 / 2.0;
             self.panel = Some(Panel {
-                rgba,
+                key: format!("glasses-menu:{}", self.version),
+                rgba: Arc::new(rgba),
                 width: PANEL_W as u32,
                 height: PANEL_H as u32,
                 yaw: (self.center.0 - half_w, self.center.0 + half_w),
                 pitch: (self.center.1 - half_h, self.center.1 + half_h),
-                version: self.version,
             });
         }
         self.panel.as_ref()

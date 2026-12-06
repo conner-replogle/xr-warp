@@ -3,47 +3,42 @@
 Where this is going: while xr-warp runs, your real monitors go dark and everything moves into the glasses.
 Straight ahead is a screen like the monitor you had there; around it, more screens and single windows
 (Spotify, YouTube) wherever you put them, with black space between. The mouse goes from one to the next
-the way you'd expect, diagonals included. Hold Super+Alt and you step back into **metaspace**: the whole
-space zoomed out, where you move and resize screens and windows. Clean, quiet, Apple-like.
+the way you'd expect, diagonals included; off an edge with nothing close beyond, it goes out into the
+space, where handles show as it nears a screen (move, resize, take out, options, add beside). No modes,
+no keys: clean, quiet, Apple-like.
 
 Decided (2026-12-02):
 
 | | |
 |---|---|
 | Trigger | Starting xr-warp (bar switch or command); stopping it brings everything back |
-| Real monitors meanwhile | Black, with a small dim glasses glyph and the escape key; powered, so coming back is instant |
+| Real monitors meanwhile | On and mirrored in the glasses (default, 2026-12-02: glasses mode lost apps to Omarchy's per-monitor workspaces); `--glasses-mode` darkens them |
 | Screens at the start | Mirror the real monitors: same size, placed as on the desk, their workspaces moved over unchanged |
-| Metaspace | Hold Super+Alt; release to drop back in |
+| Arranging | Mouse only (2026-12-02): the cursor goes out into the space at an edge, handles show on approach; no arrange mode. Super+Alt+Q still takes the cursor out where you look |
+| Standalone windows | One hidden `XR-STAGE` output, windows floating on it with gaps, each cropped out of its capture (2026-12-02; was one headless output per window) |
 | Escape | Super+Alt+Escape stops xr-warp and puts everything back, even if xr-warp died |
 
-## The one idea: the space is a Hyprland monitor whose pixels are angles
+## The model (from xreal-spatial-desk)
 
-Hyprland already does everything a desk needs: focus, the cursor crossing between things, dragging,
-tiling, keyboard. So the glasses' space is built out of Hyprland monitors, laid out in Hyprland's global
-coordinates at **45 px per degree** (the glasses' own sharpness: 1920 px over 42.3°), yaw to the right,
-pitch down:
+Everything in the space is an **item**: a flat (or side-to-side curved) panel at a yaw and pitch, so
+many degrees wide, its height from its output's aspect. Each item is its own Hyprland output, so
+Hyprland does focus, tiling and keyboard, and xr-warp does the placing:
 
-```
- Hyprland layout (x = yaw, y = pitch), far from the real monitors so the cursor can't wander back
- ┌──────────────────────── canvas: XR-SPACE (free windows, black) ───────────────────────┐
- │        ┌─ Spotify ─┐                                                                │
- │        └───────────┘     ┌──────── XR-DP-7 (screen) ────────┐                       │
- │  ┌── XR-DP-4 ──┐         │  workspace 1, tiled as on DP-7   │     ┌─ YouTube ─┐     │
- │  │  ws 11      │         └──────────────────────────────────┘     └───────────┘     │
- │  └─────────────┘                                                                    │
- └───────────────────────────────────────────────────────────────────────────────────────┘
-```
+- **Monitor**: a twin `XR-<name>` of a real monitor, with that monitor's workspaces.
+- **Window**: one app on its own headless output `XR-W-n`, held fullscreen (internal 2, client 0) on
+  a workspace with no gaps, border or rounding (a Lua workspace rule). When a bar layer comes up over
+  it, it is re-fullscreened.
+- **Virtual monitor**: `XR-V-n`, an extra screen that tiles like any monitor.
 
-- **Screens** are headless monitors (`hyprctl output create headless XR-DP-7`) with real workspaces, so
-  tiling and every Super binding work unchanged.
-- **Free windows** are floating windows on one more headless monitor, the canvas, around the screens.
-  A window at canvas pixel (x, y) is shown at yaw x/45°, pitch y/45° — so where Hyprland's cursor goes
-  is exactly where you see it go. The canvas is black: that's the space between things.
-- Monitors can't overlap in Hyprland, so the canvas is cut into rectangles around the screens (a few
-  headless monitors: above, below, left, right of the screen row). Cut lines are invisible; the cursor
-  crosses them like any monitor edge. Tested: Hyprland 0.56 makes headless monitors up to 16000x4000.
-- xr-warp captures each of these monitors (zero copy, as now) and draws each on its patch of the sphere,
-  from the head pose, with host render holding them still.
+The outputs are parked in a row in Hyprland's layout, 1000 px apart, so the cursor can't cross
+between them by itself. Each frame, xr-warp checks whether the cursor has reached an edge. If it has,
+xr-warp finds the item you'd reach by going that way on the sphere (`Space::cross`), then focuses
+that output and warps the cursor to the matching point there.
+
+A crossing only happens when what it lands on is within 3° of where the cursor left; otherwise the
+cursor goes out into the space: a transparent overlay on the glasses' output locks the pointer and reads
+relative motion (not the keyboard), and xr-warp draws its own cursor and handles on the sphere. Onto a
+screen's content (0.3° in), and the real cursor is put there.
 
 ## Pieces
 
@@ -61,33 +56,36 @@ pitch down:
   when the glasses reconnect. xr-warp listens to Hyprland's event socket and moves them back.
 - Super+Alt+Escape → `xr-warp --stop`, added to `~/.config/hypr/bindings.lua`.
 
-### 2. The canvas and free windows
-- Canvas monitors around the screens; a window sent there floats at the spot you were looking at.
-- "Send to glasses" for the active window (keybind, and in metaspace), remembered by window class and
-  title (Spotify, a YouTube tab) in `~/.config/xr-warp/space.json`, so it comes back where you left it.
-- Cursor: Hyprland draws it into the captured monitor; on a seam it shows on both sides, as on a desk.
+### 2. The spatial desk — built 2026-12-02 (tested in a spare Hyprland; not yet with the glasses)
+Built: `space` (items, surfaces, crossing, snapping, clearing overlaps, layout file), `desk`, `displays`
+(Hyprland worker), `arrange_input`, `ui` (sprites).
 
-### 3. Metaspace
-- Hold Super+Alt (a press bind starts it, a release bind ends it, both through `xr-warp` IPC).
-- The view pulls back (a smooth ~200 ms dolly out, the sphere seen from behind its centre) so the whole
-  space fits; things you point at lift slightly and show a thin outline and their name.
-- xr-warp takes the pointer (a full-screen input surface on the canvas) and moves things itself:
-  drag a window or screen to move it (screens move by re-positioning their monitor; windows by
-  `movewindowpixel`), drag a corner to resize, scroll to bring nearer or further (size), a small "+"
-  to add a screen. Release Super+Alt to drop back in, centred where you look.
-- Drawn in the renderer: soft rounded corners, a hairline outline, light text on dark glass. No chrome
-  when you're not in metaspace.
+- Window displays: Super+Alt+P sends the active window in or out. Empty displays stay until a window
+  fills them.
+- Virtual monitors: M, or the menu.
+- Pull out (toolbar or the ••• menu), then drag a window out of a screen onto its own place.
+- In the space: the bar under a screen moves it, corners resize, ✕ takes out, ••• for options, + adds a
+  monitor beside; the toolbar adds, pulls out, moves all, centres and levels; the wheel sizes.
+- The layout is kept in `~/.local/state/xr-warp/layout.json`. Windows come back by class.
 
-### 4. Persistence and the bar
-- `space.json`: screens (size, place), pinned windows (rule, place, size). The bar plugin shows the mode
-  and offers Stop / Recenter / Metaspace.
+Not yet checked:
+
+- the bar re-fullscreen with the real Omarchy bar;
+- a real mouse's relative motion (tests went through `ctl ev`);
+- everything in the glasses themselves.
+
+Next:
+
+- item turn, tilt and roll (upstream has them);
+- saved layouts;
+- popups reaching outside a window display.
 
 ## Risks
 
 - **Host render not yet seen working on Linux** (records reach the cable intact, glasses don't take them;
   see the 2026-12-02 investigation: refresh rate fixed, wearing state to confirm). Without it, xr-warp's
   own head tracking still keeps things in place, with more lag. Everything above works either way.
-- A big canvas costs GPU time; Hyprland only redraws what changed, and xr-warp only copies changed
-  monitors. Size it to what's used (grow it in metaspace), not 360°.
+- Every item is an output Hyprland renders and xr-warp captures; Hyprland only redraws what changed,
+  and xr-warp only copies changed outputs.
 - Never strand you on black monitors: restore paths above, plus the covers belong to the xr-warp process
   (they vanish if it dies), plus the escape bind works without xr-warp running.

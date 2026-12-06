@@ -1,19 +1,26 @@
 //! Captures a monitor's picture (with the cursor) through `ext-image-copy-capture-v1`, one thread and
 //! Wayland connection per monitor. A new frame comes only when the monitor's picture changes.
 //!
-//! Zero copy when the compositor offers dmabufs: three GPU buffers (GBM) in rotation; the renderer imports
+//! Or one window (`window:<address>`, Hyprland's address as `hyprctl clients` gives it): a toplevel
+//! source (`ext-foreign-toplevel-image-capture-source`) for the `ext-foreign-toplevel-list` handle whose
+//! identifier names that window; Hyprland puts the window's address in it. Without the cursor (the
+//! space draws its own over windows).
+//!
+//! Zero copy when the compositor offers dmabufs: four GPU buffers (GBM) in rotation; the renderer imports
 //! each once (EGL) and copies the newest on the GPU. Otherwise (or if the renderer can't import them)
-//! shared memory, copied by the CPU.
+//! three rotating shared-memory buffers uploaded straight from their mmap (zero full-frame CPU copy).
 
 use anyhow::{bail, Context, Result};
 use memmap2::MmapMut;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use wayland_client::protocol::{wl_buffer, wl_output, wl_registry, wl_shm, wl_shm_pool};
-use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum};
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::{ext_foreign_toplevel_handle_v1 as handle_v1, ext_foreign_toplevel_list_v1 as list_v1};
 use wayland_protocols::ext::image_capture_source::v1::client::{
-    ext_image_capture_source_v1 as source_v1, ext_output_image_capture_source_manager_v1 as output_sources,
+    ext_foreign_toplevel_image_capture_source_manager_v1 as toplevel_sources, ext_image_capture_source_v1 as source_v1,
+    ext_output_image_capture_source_manager_v1 as output_sources,
 };
 use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_frame_v1 as frame_v1, ext_image_copy_capture_manager_v1 as copier_v1,
@@ -33,20 +40,27 @@ pub struct Dmabuf {
     pub planes: Vec<(OwnedFd, u32, u32)>,
 }
 
+/// One shared-memory capture buffer, read directly by the renderer without an intermediate copy.
+pub struct ShmBuf {
+    pub map: MmapMut,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: bool,
+}
+
 /// The newest picture of one monitor, handed from its capture thread to the renderer.
 #[derive(Default)]
 pub struct Shared {
-    /// Shared-memory path: the pixels (swapped, not copied, between the threads).
-    pub pixels: Vec<u8>,
+    /// Shared-memory path: the mmap holding the newest picture.
+    pub shm: Option<Arc<ShmBuf>>,
     pub width: u32,
     pub height: u32,
-    /// Bytes in memory are R G B A (else B G R A).
-    pub rgba: bool,
     /// Zero-copy path: the buffer holding the newest picture.
     pub dmabuf: Option<Arc<Dmabuf>>,
+    /// Incremented whenever the capture buffer pool is recreated (so the renderer drops old imports).
+    pub pool_gen: u64,
     /// The renderer couldn't import a dmabuf: use shared memory from now on.
     pub dmabuf_broken: bool,
-    pub fresh: bool,
     pub frames: u64,
 }
 
@@ -57,6 +71,10 @@ struct State {
     shm: Option<wl_shm::WlShm>,
     dmabuf: Option<linux_dmabuf::ZwpLinuxDmabufV1>,
     sources: Option<output_sources::ExtOutputImageCaptureSourceManagerV1>,
+    toplevel_sources: Option<toplevel_sources::ExtForeignToplevelImageCaptureSourceManagerV1>,
+    toplevels: Option<list_v1::ExtForeignToplevelListV1>,
+    /// Toplevel handles and their identifiers (cleared once the target source is created).
+    handles: Vec<(handle_v1::ExtForeignToplevelHandleV1, String)>,
     copier: Option<copier_v1::ExtImageCopyCaptureManagerV1>,
     outputs: Vec<(wl_output::WlOutput, String)>,
     // Session constraints, a batch ending with done.
@@ -65,7 +83,7 @@ struct State {
     formats: Vec<wl_shm::Format>,
     dmabuf_device: Option<libc::dev_t>,
     dmabuf_formats: Vec<(u32, Vec<u64>)>,
-    constraints_done: bool,
+    constraints_gen: u64,
     batch_open: bool,
     stopped: bool,
     // Current frame.
@@ -80,7 +98,6 @@ impl State {
             self.formats.clear();
             self.dmabuf_formats.clear();
             self.dmabuf_device = None;
-            self.constraints_done = false;
         }
     }
 }
@@ -110,7 +127,7 @@ fn render_node(dev: libc::dev_t) -> Option<std::path::PathBuf> {
 }
 
 enum Buffer {
-    Shm { buffer: wl_buffer::WlBuffer, pool: wl_shm_pool::WlShmPool, map: MmapMut, rgba: bool },
+    Shm { buffer: wl_buffer::WlBuffer, pool: wl_shm_pool::WlShmPool, shm: Arc<ShmBuf> },
     Gpu { buffer: wl_buffer::WlBuffer, dmabuf: Arc<Dmabuf> },
 }
 
@@ -120,7 +137,16 @@ impl Buffer {
             Buffer::Shm { buffer, .. } | Buffer::Gpu { buffer, .. } => buffer,
         }
     }
-    fn destroy(self) {
+    fn is_free(&self) -> bool {
+        match self {
+            Buffer::Shm { shm, .. } => Arc::strong_count(shm) == 1,
+            Buffer::Gpu { dmabuf, .. } => Arc::strong_count(dmabuf) == 1,
+        }
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
         match self {
             Buffer::Shm { buffer, pool, .. } => {
                 buffer.destroy();
@@ -142,7 +168,7 @@ fn shm_buffer(shm: &wl_shm::WlShm, qh: &QueueHandle<State>, w: u32, h: u32, form
     let map = unsafe { MmapMut::map_mut(&file)? };
     let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
     let buffer = pool.create_buffer(0, w as i32, h as i32, (w * 4) as i32, format, qh, ());
-    Ok(Buffer::Shm { buffer, pool, map, rgba })
+    Ok(Buffer::Shm { buffer, pool, shm: Arc::new(ShmBuf { map, width: w, height: h, rgba }) })
 }
 
 fn gpu_buffer(
@@ -177,6 +203,36 @@ fn gpu_buffer(
     Ok(Buffer::Gpu { buffer, dmabuf: Arc::new(Dmabuf { id, width: w, height: h, fourcc: format, modifier, planes }) })
 }
 
+/// Dispatches Wayland events while checking `running`, waking at least every 100 ms so static
+/// outputs stop promptly without leaking threads or VRAM.
+fn dispatch_step(conn: &Connection, queue: &mut EventQueue<State>, st: &mut State, running: &AtomicBool) -> Result<bool> {
+    queue.dispatch_pending(st)?;
+    conn.flush()?;
+    if !running.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    if let Some(guard) = queue.prepare_read() {
+        let mut pfd = libc::pollfd { fd: conn.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        let r = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if r < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() != std::io::ErrorKind::Interrupted {
+                return Err(e.into());
+            }
+            return Ok(true);
+        }
+        if r == 0 {
+            return Ok(true);
+        }
+        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            bail!("Wayland connection closed");
+        }
+        guard.read()?;
+        queue.dispatch_pending(st)?;
+    }
+    Ok(true)
+}
+
 /// Starts capturing the output named `name`; its pictures appear in the returned `Shared`.
 pub fn start(name: String, running: Arc<AtomicBool>) -> Arc<Mutex<Shared>> {
     let shared = Arc::new(Mutex::new(Shared::default()));
@@ -186,10 +242,17 @@ pub fn start(name: String, running: Arc<AtomicBool>) -> Arc<Mutex<Shared>> {
         .spawn(move || {
             while running.load(Ordering::Relaxed) {
                 match capture(&name, &out, &running) {
-                    Ok(()) => eprintln!("[capture {name}] stopped; starting again"),
-                    Err(e) => eprintln!("[capture {name}] {e:#}; trying again"),
+                    Ok(()) if running.load(Ordering::Relaxed) => eprintln!("[capture {name}] stopped; starting again"),
+                    Ok(()) => break,
+                    Err(e) if running.load(Ordering::Relaxed) => eprintln!("[capture {name}] {e:#}; trying again"),
+                    Err(_) => break,
                 }
-                std::thread::sleep(std::time::Duration::from_secs(1));
+                for _ in 0..10 {
+                    if !running.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
         })
         .unwrap();
@@ -205,34 +268,81 @@ fn capture(name: &str, shared: &Arc<Mutex<Shared>>, running: &AtomicBool) -> Res
     queue.roundtrip(&mut st)?;
     queue.roundtrip(&mut st)?; // output names
     let shm = st.shm.clone().context("no wl_shm")?;
-    let sources = st.sources.clone().context("the compositor has no ext-output-image-capture-source")?;
     let copier = st.copier.clone().context("the compositor has no ext-image-copy-capture")?;
-    let output = st.outputs.iter().find(|(_, n)| n == name).map(|(o, _)| o.clone()).with_context(|| format!("no output {name}"))?;
-    let source = sources.create_source(&output, &qh, ());
-    let session = copier.create_session(&source, copier_v1::Options::PaintCursors, &qh, ());
+    let (source, options) = match name.strip_prefix("window:") {
+        Some(address) => {
+            let sources = st.toplevel_sources.clone().context("the compositor has no ext-foreign-toplevel-image-capture-source")?;
+            st.toplevels.as_ref().context("the compositor has no ext-foreign-toplevel-list")?;
+            queue.roundtrip(&mut st)?; // the handles' identifiers
+            // Hyprland names a toplevel handle by the window's stable id (`hyprctl clients`).
+            let want = crate::hypr::clients()?
+                .into_iter()
+                .find(|c| c.address == address)
+                .map(|c| c.stable_id)
+                .filter(|id| !id.is_empty())
+                .with_context(|| format!("no window {address}"))?;
+            let handle = st
+                .handles
+                .iter()
+                .find(|(_, id)| id.eq_ignore_ascii_case(&want))
+                .map(|(h, _)| h.clone())
+                .with_context(|| format!("no toplevel for window {address} (stable id {want}; identifiers: {})", st.handles.iter().map(|h| h.1.as_str()).collect::<Vec<_>>().join(" ")))?;
+            let src = sources.create_source(&handle, &qh, ());
+            // Release the toplevel list & handles so we don't accumulate every future window opened.
+            if let Some(list) = st.toplevels.take() {
+                list.stop();
+            }
+            for (h, _) in st.handles.drain(..) {
+                h.destroy();
+            }
+            (src, copier_v1::Options::empty())
+        }
+        None => {
+            if let Some(list) = st.toplevels.take() {
+                list.stop();
+            }
+            for (h, _) in st.handles.drain(..) {
+                h.destroy();
+            }
+            let sources = st.sources.clone().context("the compositor has no ext-output-image-capture-source")?;
+            let output = st.outputs.iter().find(|(_, n)| n == name).map(|(o, _)| o.clone()).with_context(|| format!("no output {name}"))?;
+            (sources.create_source(&output, &qh, ()), copier_v1::Options::PaintCursors)
+        }
+    };
+    let session = copier.create_session(&source, options, &qh, ());
     let mut buffers: Vec<Buffer> = vec![];
     let mut next = 0usize;
     let mut gbm: Option<(libc::dev_t, gbm::Device<std::fs::File>)> = None;
-    let mut back: Vec<u8> = vec![];
+    let mut used_gen = 0u64;
     let mut said = String::new();
     let result = (|| -> Result<()> {
         while running.load(Ordering::Relaxed) {
-            while !st.constraints_done && !st.stopped {
-                queue.blocking_dispatch(&mut st)?;
+            while st.constraints_gen == 0 && !st.stopped && running.load(Ordering::Relaxed) {
+                if !dispatch_step(&conn, &mut queue, &mut st, running)? {
+                    return Ok(());
+                }
             }
-            if st.stopped {
+            if st.stopped || !running.load(Ordering::Relaxed) {
                 return Ok(());
             }
             let (w, h) = (st.want_w, st.want_h);
+            if w == 0 || h == 0 {
+                let cur = st.constraints_gen;
+                while st.constraints_gen == cur && !st.stopped && running.load(Ordering::Relaxed) {
+                    if !dispatch_step(&conn, &mut queue, &mut st, running)? {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
             let broken = shared.lock().unwrap().dmabuf_broken;
-            let need_new = match buffers.first() {
-                None => true,
-                Some(Buffer::Gpu { dmabuf, .. }) => dmabuf.width != w || dmabuf.height != h || broken,
-                Some(Buffer::Shm { map, .. }) => map.len() != (w * h * 4) as usize,
-            };
+            let need_new = buffers.is_empty()
+                || used_gen != st.constraints_gen
+                || matches!(buffers.first(), Some(Buffer::Gpu { .. }) if broken);
             if need_new {
-                buffers.drain(..).for_each(Buffer::destroy);
-                // Zero copy if offered and it works; else shared memory.
+                buffers.clear();
+                used_gen = st.constraints_gen;
+                // Zero copy if offered and it works; else rotating shared memory buffers.
                 let gpu = (|| -> Result<Vec<Buffer>> {
                     if broken {
                         bail!("the renderer can't import dmabufs");
@@ -250,7 +360,8 @@ fn capture(name: &str, shared: &Arc<Mutex<Shared>>, running: &AtomicBool) -> Res
                         gbm = Some((dev, gbm::Device::new(f)?));
                     }
                     let g = &gbm.as_ref().unwrap().1;
-                    (0..3).map(|_| gpu_buffer(g, &dmabuf, &qh, w, h, format, &mods)).collect()
+                    // 4 buffers: 1 latest in Shared, <=1 being blitted by Renderer, >=2 free for compositor.
+                    (0..4).map(|_| gpu_buffer(g, &dmabuf, &qh, w, h, format, &mods)).collect()
                 })();
                 buffers = match gpu {
                     Ok(b) => {
@@ -268,25 +379,45 @@ fn capture(name: &str, shared: &Arc<Mutex<Shared>>, running: &AtomicBool) -> Res
                             eprintln!("[capture {name}] {msg}");
                             said = msg;
                         }
-                        vec![shm_buffer(&shm, &qh, w, h, format, rgba)?]
+                        (0..3).map(|_| shm_buffer(&shm, &qh, w, h, format, rgba)).collect::<Result<Vec<_>>>()?
                     }
                 };
+                let mut s = shared.lock().unwrap();
+                s.pool_gen = s.pool_gen.wrapping_add(1);
+                s.dmabuf = None;
+                s.shm = None;
             }
-            let b = &buffers[next % buffers.len()];
+            // Pick a buffer that neither Shared nor Renderer is currently holding.
+            let nbuf = buffers.len();
+            let idx = (0..nbuf)
+                .map(|off| (next + off) % nbuf)
+                .find(|&i| buffers[i].is_free())
+                .unwrap_or(next % nbuf);
+            let b = &buffers[idx];
             st.ready = false;
             st.failed = None;
             let frame = session.create_frame(&qh, ());
             frame.attach_buffer(b.wl());
             frame.damage_buffer(0, 0, w as i32, h as i32);
             frame.capture();
-            while !st.ready && st.failed.is_none() && !st.stopped {
-                queue.blocking_dispatch(&mut st)?;
+            while !st.ready && st.failed.is_none() && !st.stopped && running.load(Ordering::Relaxed) {
+                if !dispatch_step(&conn, &mut queue, &mut st, running)? {
+                    break;
+                }
             }
             frame.destroy();
+            if !running.load(Ordering::Relaxed) || st.stopped {
+                return Ok(());
+            }
             if let Some(reason) = st.failed.take() {
                 match reason {
                     WEnum::Value(frame_v1::FailureReason::BufferConstraints) => {
-                        st.constraints_done = false; // new constraints follow
+                        // Only wait for a new constraints Done if one hasn't already arrived!
+                        while st.constraints_gen == used_gen && !st.stopped && running.load(Ordering::Relaxed) {
+                            if !dispatch_step(&conn, &mut queue, &mut st, running)? {
+                                return Ok(());
+                            }
+                        }
                         continue;
                     }
                     WEnum::Value(frame_v1::FailureReason::Stopped) => return Ok(()),
@@ -296,33 +427,29 @@ fn capture(name: &str, shared: &Arc<Mutex<Shared>>, running: &AtomicBool) -> Res
             if !st.ready {
                 continue;
             }
-            next += 1;
+            next = (idx + 1) % nbuf;
             match b {
                 Buffer::Gpu { dmabuf, .. } => {
                     let mut s = shared.lock().unwrap();
                     s.dmabuf = Some(dmabuf.clone());
+                    s.shm = None;
                     s.width = w;
                     s.height = h;
-                    s.fresh = true;
                     s.frames += 1;
                 }
-                Buffer::Shm { map, rgba, .. } => {
-                    back.clear();
-                    back.extend_from_slice(&map[..]);
+                Buffer::Shm { shm, .. } => {
                     let mut s = shared.lock().unwrap();
-                    std::mem::swap(&mut s.pixels, &mut back);
+                    s.shm = Some(shm.clone());
                     s.dmabuf = None;
                     s.width = w;
                     s.height = h;
-                    s.rgba = *rgba;
-                    s.fresh = true;
                     s.frames += 1;
                 }
             }
         }
         Ok(())
     })();
-    buffers.drain(..).for_each(Buffer::destroy);
+    buffers.clear();
     session.destroy();
     source.destroy();
     let _ = conn.flush();
@@ -336,6 +463,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_shm" => st.shm = Some(reg.bind(name, 1, qh, ())),
                 "zwp_linux_dmabuf_v1" if version >= 3 => st.dmabuf = Some(reg.bind(name, 3, qh, ())),
                 "ext_output_image_capture_source_manager_v1" => st.sources = Some(reg.bind(name, 1, qh, ())),
+                "ext_foreign_toplevel_image_capture_source_manager_v1" => st.toplevel_sources = Some(reg.bind(name, 1, qh, ())),
+                "ext_foreign_toplevel_list_v1" => st.toplevels = Some(reg.bind(name, 1, qh, ())),
                 "ext_image_copy_capture_manager_v1" => st.copier = Some(reg.bind(name, 1, qh, ())),
                 "wl_output" if version >= 4 => {
                     let o = reg.bind(name, 4, qh, ());
@@ -378,11 +507,11 @@ impl Dispatch<session_v1::ExtImageCopyCaptureSessionV1, ()> for State {
             }
             session_v1::Event::DmabufFormat { format, modifiers } => {
                 st.new_batch();
-                let mods = modifiers.chunks_exact(8).map(|c| u64::from_ne_bytes(c.try_into().unwrap())).collect();
+                let mods = modifiers.as_chunks::<8>().0.iter().map(|c| u64::from_ne_bytes(*c)).collect();
                 st.dmabuf_formats.push((format, mods));
             }
             session_v1::Event::Done => {
-                st.constraints_done = true;
+                st.constraints_gen = st.constraints_gen.wrapping_add(1).max(1);
                 st.batch_open = false;
             }
             session_v1::Event::Stopped => st.stopped = true,
@@ -401,6 +530,27 @@ impl Dispatch<frame_v1::ExtImageCopyCaptureFrameV1, ()> for State {
     }
 }
 
+impl Dispatch<list_v1::ExtForeignToplevelListV1, ()> for State {
+    fn event(st: &mut Self, _: &list_v1::ExtForeignToplevelListV1, ev: list_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let list_v1::Event::Toplevel { toplevel } = ev {
+            st.handles.push((toplevel, String::new()));
+        }
+    }
+    wayland_client::event_created_child!(State, list_v1::ExtForeignToplevelListV1, [
+        list_v1::EVT_TOPLEVEL_OPCODE => (handle_v1::ExtForeignToplevelHandleV1, ()),
+    ]);
+}
+
+impl Dispatch<handle_v1::ExtForeignToplevelHandleV1, ()> for State {
+    fn event(st: &mut Self, h: &handle_v1::ExtForeignToplevelHandleV1, ev: handle_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let handle_v1::Event::Identifier { identifier } = ev {
+            if let Some(e) = st.handles.iter_mut().find(|(x, _)| x == h) {
+                e.1 = identifier;
+            }
+        }
+    }
+}
+
 macro_rules! ignore_events {
     ($($t:ty),*) => {$(
         impl Dispatch<$t, ()> for State {
@@ -415,6 +565,7 @@ ignore_events!(
     linux_dmabuf::ZwpLinuxDmabufV1,
     dmabuf_params::ZwpLinuxBufferParamsV1,
     output_sources::ExtOutputImageCaptureSourceManagerV1,
+    toplevel_sources::ExtForeignToplevelImageCaptureSourceManagerV1,
     source_v1::ExtImageCaptureSourceV1,
     copier_v1::ExtImageCopyCaptureManagerV1
 );

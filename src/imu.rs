@@ -5,7 +5,7 @@
 //! 0x18 u32 report type (0x0B IMU) | 0x1C gyro xyz f32 | 0x28 accel xyz f32 | 0x40 temperature f32`.
 //! Values are in the sensor's frame: x right, y down, z forward.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,45 +29,61 @@ pub struct Parser {
     buf: Vec<u8>,
 }
 
+fn parse_slice(b: &[u8], out: &mut Vec<Sample>) -> usize {
+    let mut i = 0;
+    while b.len() - i >= 6 {
+        let len = u32::from_be_bytes(b[i + 2..i + 6].try_into().unwrap()) as usize;
+        if !((b[i] == 0x28 || b[i] == 0x27) && b[i + 1] == 0x36 && (0x48..=MAX_BODY).contains(&len)) {
+            i += 1;
+            continue;
+        }
+        if b.len() - i < 6 + len {
+            break;
+        }
+        let body = &b[i + 6..i + 6 + len];
+        let u32_at = |o: usize| u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
+        let f32_at = |o: usize| f32::from_bits(u32_at(o));
+        if u32_at(0x18) == REPORT_IMU {
+            out.push(Sample {
+                timestamp_ns: u64::from_le_bytes(body[0x08..0x10].try_into().unwrap()),
+                gyro: [f32_at(0x1C), f32_at(0x20), f32_at(0x24)],
+                accel: [f32_at(0x28), f32_at(0x2C), f32_at(0x30)],
+                temperature_c: f32_at(0x40),
+            });
+        }
+        i += 6 + len;
+    }
+    i
+}
+
 impl Parser {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<Sample>) {
-        self.buf.extend_from_slice(bytes);
-        let b = &self.buf;
-        let mut i = 0;
-        while b.len() - i >= 6 {
-            let len = u32::from_be_bytes(b[i + 2..i + 6].try_into().unwrap()) as usize;
-            if !((b[i] == 0x28 || b[i] == 0x27) && b[i + 1] == 0x36 && (0x48..=MAX_BODY).contains(&len)) {
-                i += 1;
-                continue;
+        // Fast path: parse directly from `bytes` without copying when no leftover bytes exist.
+        if self.buf.is_empty() {
+            let used = parse_slice(bytes, out);
+            if used < bytes.len() {
+                self.buf.extend_from_slice(&bytes[used..]);
             }
-            if b.len() - i < 6 + len {
-                break;
-            }
-            let body = &b[i + 6..i + 6 + len];
-            let u32_at = |o: usize| u32::from_le_bytes(body[o..o + 4].try_into().unwrap());
-            let f32_at = |o: usize| f32::from_bits(u32_at(o));
-            if u32_at(0x18) == REPORT_IMU {
-                out.push(Sample {
-                    timestamp_ns: u64::from_le_bytes(body[0x08..0x10].try_into().unwrap()),
-                    gyro: [f32_at(0x1C), f32_at(0x20), f32_at(0x24)],
-                    accel: [f32_at(0x28), f32_at(0x2C), f32_at(0x30)],
-                    temperature_c: f32_at(0x40),
-                });
-            }
-            i += 6 + len;
+            return;
         }
-        self.buf.drain(..i);
+        self.buf.extend_from_slice(bytes);
+        let used = parse_slice(&self.buf, out);
+        self.buf.drain(..used);
     }
 }
 
 /// Connects (and reconnects) to the IMU stream; `on_sample(sample, host seconds)` per sample.
-pub fn start(running: Arc<AtomicBool>, mut on_sample: impl FnMut(&Sample, f64) + Send + 'static) {
+/// Returns a flag reflecting whether the IMU stream is currently connected.
+pub fn start(running: Arc<AtomicBool>, mut on_sample: impl FnMut(&Sample, f64) + Send + 'static) -> Arc<AtomicBool> {
+    let connected = Arc::new(AtomicBool::new(false));
+    let conn_flag = connected.clone();
     std::thread::Builder::new()
         .name("xr.imu".into())
         .spawn(move || {
             let mut said = false;
             while running.load(Ordering::Relaxed) {
                 let Some(mut s) = crate::control::dial(IMU_PORT) else {
+                    conn_flag.store(false, Ordering::Release);
                     if !said {
                         eprintln!("[imu] no connection to the glasses yet");
                         said = true;
@@ -76,15 +92,18 @@ pub fn start(running: Arc<AtomicBool>, mut on_sample: impl FnMut(&Sample, f64) +
                     continue;
                 };
                 said = false;
+                conn_flag.store(true, Ordering::Release);
                 eprintln!("[imu] connected");
                 s.set_read_timeout(Some(Duration::from_secs(2))).ok();
                 let mut parser = Parser::default();
                 let mut chunk = vec![0u8; 65536];
-                let mut samples = vec![];
+                let mut samples = Vec::with_capacity(64);
                 while running.load(Ordering::Relaxed) {
                     let n = match s.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(n) => n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     };
                     let now = crate::now_s();
                     samples.clear();
@@ -93,11 +112,15 @@ pub fn start(running: Arc<AtomicBool>, mut on_sample: impl FnMut(&Sample, f64) +
                         on_sample(smp, now);
                     }
                 }
-                eprintln!("[imu] stream ended; dialling again");
-                std::thread::sleep(Duration::from_millis(1500));
+                conn_flag.store(false, Ordering::Release);
+                if running.load(Ordering::Relaxed) {
+                    eprintln!("[imu] stream ended; dialling again");
+                    std::thread::sleep(Duration::from_millis(1500));
+                }
             }
         })
         .unwrap();
+    connected
 }
 
 #[cfg(test)]

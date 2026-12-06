@@ -1,7 +1,7 @@
 // node test/model.test.js
 const fs = require("fs"), path = require("path"), assert = require("assert")
 const src = fs.readFileSync(path.join(__dirname, "..", "Model.js"), "utf8").replace(".pragma library", "")
-const M = new Function(src + "; return { modelName, parseStatus, findGlasses, stateOf, running, uptime }")()
+const M = new Function(src + "; return { modelName, parseStatus, findGlasses, leasedGlasses, stateOf, running, uptime }")()
 
 const s = M.parseStatus(JSON.stringify({ pid: 4242, phase: "running", host_render: true, held: null, fps: 59.6,
   screens: ["DP-7", "<img src=https://example.invalid/x>"], tint: 1, brightness: 6, error: "x".repeat(1000) }))
@@ -32,4 +32,6 @@ assert.strictEqual(M.stateOf({ phase: "running", hostRender: true }, false, g), 
 assert.ok(M.running("holding") && !M.running("ready"))
 assert.strictEqual(M.uptime(100, 3_825_000), "1 h 2 min")
 assert.strictEqual(M.parseStatus(JSON.stringify({ pid: 9, model: "Nreal XREAL 1S" })).model, "XREAL 1S")
+assert.deepStrictEqual(M.leasedGlasses("DP-2\n"), { name: "DP-2", model: "XREAL glasses", mode: "leased", disabled: false })
+assert.strictEqual(M.leasedGlasses("   "), null)
 console.log("ok")

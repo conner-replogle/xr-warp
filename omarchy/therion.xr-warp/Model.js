@@ -1,10 +1,12 @@
 .pragma library
 
 // Pure logic for the xr-warp widget: reading xr-warp's status file and the
-// glasses' monitor out of `hyprctl monitors all -j`. No QML, so it is testable
-// with node (test/model.test.js).
+// glasses' monitor out of `hyprctl monitors all -j` (or a leased DRM connector).
+// No QML, so it is testable with node (test/model.test.js).
 
 var MAX_TEXT = 300
+var PHASES = ["starting", "running", "stopping", "failed"]
+var RUNNING_STATES = ["starting", "holding", "adrift", "flat", "stopping"]
 
 function clip(value) {
   var s = value === undefined || value === null ? "" : String(value)
@@ -28,11 +30,10 @@ function parseStatus(text) {
   if (!v || typeof v !== "object" || Array.isArray(v)) return null
   var pid = intOr(v.pid, 0)
   if (pid <= 1) return null
-  var phases = ["starting", "running", "stopping", "failed"]
   var screens = Array.isArray(v.screens) ? v.screens.slice(0, 16).map(clip) : []
   return {
     pid: pid,
-    phase: phases.indexOf(v.phase) >= 0 ? v.phase : "starting",
+    phase: PHASES.indexOf(v.phase) >= 0 ? v.phase : "starting",
     output: clip(v.output),
     model: modelName(v.model),
     firmware: clip(v.firmware),
@@ -70,6 +71,14 @@ function findGlasses(text) {
   return null
 }
 
+// Fallback for DRM-leased glasses (non-desktop EDID, not listed in `hyprctl monitors`):
+// a single connector name like "DP-2" discovered from `/sys/class/drm`.
+function leasedGlasses(connector) {
+  var name = clip(String(connector || "").trim())
+  if (!name) return null
+  return { name: name, model: "XREAL glasses", mode: "leased", disabled: false }
+}
+
 // One word for the bar and the panel:
 //   off        no glasses, xr-warp not running
 //   ready      glasses plugged in, xr-warp not running
@@ -91,7 +100,7 @@ function stateOf(status, alive, glasses) {
 }
 
 function running(state) {
-  return ["starting", "holding", "adrift", "flat", "stopping"].indexOf(state) >= 0
+  return RUNNING_STATES.indexOf(state) >= 0
 }
 
 function uptime(startedUnix, nowMs) {

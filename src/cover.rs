@@ -3,22 +3,28 @@
 //! into shared memory. The surfaces belong to this process, so if xr-warp dies they go with it.
 
 use ab_glyph::{point, Font, FontVec, PxScale, ScaleFont};
-use anyhow::{Context, Result};
-use std::os::fd::AsFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use anyhow::{bail, Context, Result};
+use memmap2::MmapMut;
+use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::sync::Mutex;
+use std::thread::JoinHandle;
 use wayland_client::protocol::{wl_buffer, wl_compositor, wl_output, wl_registry, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1 as layer_shell, zwlr_layer_surface_v1 as layer_surface};
 
 pub const ESCAPE_KEYS: &str = "Super + Alt + Esc";
 
-static STOP: AtomicBool = AtomicBool::new(false);
+static HANDLE: Mutex<Option<(OwnedFd, JoinHandle<()>)>> = Mutex::new(None);
 
-/// Takes the covers down.
+/// Takes the covers down immediately and waits for the Wayland thread to finish destroying them.
 pub fn stop() {
-    STOP.store(true, Ordering::Relaxed);
-    // Give the cover thread a moment to destroy its surfaces before the monitors are needed.
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    if let Some((wake, join)) = HANDLE.lock().unwrap().take() {
+        let one: u64 = 1;
+        unsafe {
+            libc::write(wake.as_raw_fd(), (&one as *const u64).cast(), 8);
+        }
+        let _ = join.join();
+    }
 }
 
 struct Cover {
@@ -42,7 +48,7 @@ struct St {
 
 /// Covers the outputs named (with their scales) until `stop()`.
 pub fn start(outputs: Vec<(String, f64)>) -> Result<()> {
-    STOP.store(false, Ordering::Relaxed);
+    stop();
     let conn = Connection::connect_to_env().context("connecting to Wayland")?;
     let mut queue = conn.new_event_queue::<St>();
     let qh = queue.handle();
@@ -67,10 +73,17 @@ pub fn start(outputs: Vec<(String, f64)>) -> Result<()> {
         surface.commit();
         covers.push(Cover { output: name, scale: scale.ceil().max(1.0) as i32, surface, layer, drawn: false, buffer: None });
     }
+    let raw_efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if raw_efd < 0 {
+        bail!("eventfd: {}", std::io::Error::last_os_error());
+    }
+    let wake = unsafe { OwnedFd::from_raw_fd(raw_efd) };
+    let thread_wake = wake.try_clone()?;
     let font = crate::menu::system_font("sans");
-    std::thread::Builder::new().name("xr.cover".into()).spawn(move || {
-        let fd = conn.as_fd().try_clone_to_owned().ok();
-        while !STOP.load(Ordering::Relaxed) {
+    let join = std::thread::Builder::new().name("xr.cover".into()).spawn(move || {
+        let wl_fd = conn.as_fd().as_raw_fd();
+        let w_fd = thread_wake.as_raw_fd();
+        loop {
             let _ = queue.dispatch_pending(&mut st);
             for (id, w, h) in std::mem::take(&mut st.configures) {
                 if let Some(c) = covers.iter_mut().find(|c| c.layer.id().protocol_id() == id) {
@@ -84,14 +97,24 @@ pub fn start(outputs: Vec<(String, f64)>) -> Result<()> {
                 }
             }
             let _ = conn.flush();
-            // Wait for events, at most 200 ms (to see `stop`).
             if let Some(guard) = queue.prepare_read() {
-                if let Some(fd) = &fd {
-                    use std::os::fd::AsRawFd;
-                    let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-                    if unsafe { libc::poll(&mut p, 1, 200) } > 0 {
-                        let _ = guard.read();
+                let mut pfds = [
+                    libc::pollfd { fd: wl_fd, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: w_fd, events: libc::POLLIN, revents: 0 },
+                ];
+                let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+                if r < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
                     }
+                    break;
+                }
+                if pfds[1].revents != 0 || pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    drop(guard);
+                    break;
+                }
+                if pfds[0].revents & libc::POLLIN != 0 && guard.read().is_err() {
+                    break;
                 }
             }
         }
@@ -104,19 +127,24 @@ pub fn start(outputs: Vec<(String, f64)>) -> Result<()> {
         }
         let _ = conn.flush();
     })?;
+    *HANDLE.lock().unwrap() = Some((wake, join));
     Ok(())
 }
 
 fn draw(st: &St, qh: &QueueHandle<St>, c: &mut Cover, w: u32, h: u32, font: Option<&FontVec>) -> Result<()> {
     let s = c.scale;
     let (pw, ph) = (w as usize * s as usize, h as usize * s as usize);
-    let mut px = vec![0u8; pw * ph * 4]; // XRGB8888, little-endian: B G R X
-    paint(&mut px, pw, ph, s as f32, font);
-    let size = px.len();
+    let size = pw * ph * 4;
+    // Paint directly into the zero-filled memfd mmap: untouched black pages are never faulted in.
     let fd = memfd()?;
-    nix_write(&fd, &px)?;
+    let file = std::fs::File::from(fd);
+    file.set_len(size as u64)?;
+    {
+        let mut map = unsafe { MmapMut::map_mut(&file)? };
+        paint(&mut map, pw, ph, s as f32, font);
+    }
     let shm = st.shm.as_ref().context("no wl_shm")?;
-    let pool = shm.create_pool(fd.as_fd(), size as i32, qh, ());
+    let pool = shm.create_pool(file.as_fd(), size as i32, qh, ());
     let buffer = pool.create_buffer(0, pw as i32, ph as i32, pw as i32 * 4, wl_shm::Format::Xrgb8888, qh, ());
     pool.destroy();
     c.surface.set_buffer_scale(s);
@@ -127,20 +155,12 @@ fn draw(st: &St, qh: &QueueHandle<St>, c: &mut Cover, w: u32, h: u32, font: Opti
     Ok(())
 }
 
-fn memfd() -> Result<std::os::fd::OwnedFd> {
-    use std::os::fd::FromRawFd;
+fn memfd() -> Result<OwnedFd> {
     let fd = unsafe { libc::memfd_create(c"xr-warp-cover".as_ptr(), libc::MFD_CLOEXEC) };
     if fd < 0 {
-        anyhow::bail!("memfd_create: {}", std::io::Error::last_os_error());
+        bail!("memfd_create: {}", std::io::Error::last_os_error());
     }
-    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
-}
-
-fn nix_write(fd: &std::os::fd::OwnedFd, data: &[u8]) -> Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::File::from(fd.try_clone()?);
-    f.write_all(data)?;
-    Ok(())
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// Black; in the middle a thin glasses outline, then the two lines. `s` = pixels per logical pixel.
@@ -150,8 +170,8 @@ pub fn paint(px: &mut [u8], w: usize, h: usize, s: f32, font: Option<&FontVec>) 
     let (lw, lh, gap, r, stroke) = (34.0 * s, 24.0 * s, 10.0 * s, 9.0 * s, 1.5 * s);
     let lenses = [(cx - gap / 2.0 - lw / 2.0, cy), (cx + gap / 2.0 + lw / 2.0, cy)];
     let icon = [99u8, 99, 102]; // #636366
-    let (x0, x1) = ((cx - gap / 2.0 - lw - 8.0 * s) as usize, (cx + gap / 2.0 + lw + 8.0 * s) as usize);
-    let (y0, y1) = ((cy - lh) as usize, (cy + lh) as usize);
+    let (x0, x1) = ((cx - gap / 2.0 - lw - 8.0 * s).max(0.0) as usize, (cx + gap / 2.0 + lw + 8.0 * s).max(0.0) as usize);
+    let (y0, y1) = ((cy - lh).max(0.0) as usize, (cy + lh).max(0.0) as usize);
     for y in y0..y1.min(h) {
         for x in x0..x1.min(w) {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -175,8 +195,8 @@ pub fn paint(px: &mut [u8], w: usize, h: usize, s: f32, font: Option<&FontVec>) 
         }
     }
     if let Some(f) = font {
-        text_centered(px, w, h, f, "Glasses in use", 17.0 * s, cy + lh + 30.0 * s, [142, 142, 147]);
-        text_centered(px, w, h, f, &format!("{ESCAPE_KEYS} to return"), 13.0 * s, cy + lh + 56.0 * s, [72, 72, 74]);
+        text_centered(px, (w, h), f, "Glasses in use", 17.0 * s, cy + lh + 30.0 * s, [142, 142, 147]);
+        text_centered(px, (w, h), f, &format!("{ESCAPE_KEYS} to return"), 13.0 * s, cy + lh + 56.0 * s, [72, 72, 74]);
     }
 }
 
@@ -189,7 +209,7 @@ fn blend(px: &mut [u8], w: usize, x: usize, y: usize, c: [u8; 3], a: f32) {
     }
 }
 
-fn text_centered(px: &mut [u8], w: usize, h: usize, font: &FontVec, s: &str, size: f32, baseline: f32, c: [u8; 3]) {
+fn text_centered(px: &mut [u8], (w, h): (usize, usize), font: &FontVec, s: &str, size: f32, baseline: f32, c: [u8; 3]) {
     let scale = PxScale::from(size);
     let sf = font.as_scaled(scale);
     let width: f32 = s.chars().map(|ch| sf.h_advance(font.glyph_id(ch))).sum();

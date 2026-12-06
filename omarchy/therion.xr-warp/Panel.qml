@@ -40,7 +40,6 @@ Panel {
   // Cursor rows: 0 the start/stop switch, 1 recenter, 2 the log.
   property int rowIndex: 0
   property bool cursorActive: false
-  readonly property var rows: [0, 1, 2]
 
   function rowEnabled(row) {
     if (row === 0) return xr.running ? !xr.busy || st === "starting" : xr.glasses !== null
@@ -74,6 +73,7 @@ Panel {
   onOpenedChanged: if (opened) {
     cursorActive = false
     rowIndex = 0
+    xr.now = Date.now()
     xr.refresh()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }

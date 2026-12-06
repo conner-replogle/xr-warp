@@ -37,19 +37,41 @@ pub const PLANE_DISTANCE: f32 = 100_000.0;
 /// x y z w
 pub type Quat4 = [f32; 4];
 
-// ---- Protobuf (proto3: zero values left out, as the glasses' parser expects) ----
+// ---- Stack-allocated Protobuf (proto3: zero values left out, zero heap allocations) ----
 
-#[derive(Default, Clone)]
-struct Proto(Vec<u8>);
+struct Proto<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
 
-impl Proto {
+impl<const N: usize> Proto<N> {
+    #[inline]
+    const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+    #[inline]
+    fn push(&mut self, b: u8) {
+        self.buf[self.len] = b;
+        self.len += 1;
+    }
+    #[inline]
+    fn extend(&mut self, bytes: &[u8]) {
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+    }
+    #[inline]
     fn raw(&mut self, mut v: u64) {
         while v & !0x7F != 0 {
-            self.0.push((v & 0x7F) as u8 | 0x80);
+            self.push((v & 0x7F) as u8 | 0x80);
             v >>= 7;
         }
-        self.0.push(v as u8);
+        self.push(v as u8);
     }
+    #[inline]
     fn varint(&mut self, field: u64, v: u64) {
         if v == 0 {
             return;
@@ -57,158 +79,259 @@ impl Proto {
         self.raw(field << 3);
         self.raw(v);
     }
+    #[inline]
     fn float(&mut self, field: u64, v: f32) {
         if v.to_bits() == 0 {
             return;
         }
         self.raw(field << 3 | 5);
-        self.0.extend_from_slice(&v.to_bits().to_le_bytes());
+        self.extend(&v.to_bits().to_le_bytes());
     }
-    fn message(&mut self, field: u64, m: &Proto) {
+    #[inline]
+    fn message(&mut self, field: u64, bytes: &[u8]) {
         self.raw(field << 3 | 2);
-        self.raw(m.0.len() as u64);
-        self.0.extend_from_slice(&m.0);
-    }
-    fn rotation(q: Quat4) -> Proto {
-        let mut p = Proto::default();
-        p.float(1, q[0]);
-        p.float(2, q[1]);
-        p.float(3, q[2]);
-        p.float(4, q[3]);
-        p
+        self.raw(bytes.len() as u64);
+        self.extend(bytes);
     }
 }
 
+#[inline]
+fn rotation(q: Quat4) -> Proto<24> {
+    let mut p = Proto::new();
+    p.float(1, q[0]);
+    p.float(2, q[1]);
+    p.float(3, q[2]);
+    p.float(4, q[3]);
+    p
+}
+
+#[inline]
 fn be32(v: u32) -> [u8; 4] {
     v.to_be_bytes()
 }
 
-fn device_frame(payload: &[u8]) -> Vec<u8> {
-    let mut out = DEVICE_MESSAGE.to_be_bytes().to_vec();
-    out.extend_from_slice(&be32(payload.len() as u32));
-    out.extend_from_slice(payload);
-    out
+/// Encodes one 0x2AF8 head-pose device message directly into `out` (zero heap allocations).
+pub fn pose_message_into(q: Quat4, timestamp_ns: u64, out: &mut [u8; 160]) -> &[u8] {
+    let rot = rotation(q);
+    let mut transform = Proto::<32>::new();
+    transform.message(1, &[]);
+    transform.message(2, rot.as_slice());
+
+    let mut pose = Proto::<48>::new();
+    pose.message(1, transform.as_slice());
+    pose.varint(2, timestamp_ns);
+
+    let mut guid = Proto::<16>::new();
+    guid.varint(1, GUID_HIGH);
+    guid.varint(2, DEFINITION_3DOF);
+
+    let mut msg = Proto::<64>::new();
+    msg.message(1, guid.as_slice());
+    msg.varint(3, DEFINITION_3DOF);
+    msg.message(4, pose.as_slice());
+
+    let desc = REMOTE_TRACKER.as_bytes();
+    let msg_bytes = msg.as_slice();
+    let body_len = 32 + desc.len() + msg_bytes.len();
+
+    out[0..2].copy_from_slice(&DEVICE_MESSAGE.to_be_bytes());
+    out[2..6].copy_from_slice(&be32(body_len as u32));
+    out[6..38].fill(0);
+    out[6..14].copy_from_slice(&PERCEPTION_CATEGORY.to_le_bytes());
+    out[22..26].copy_from_slice(&(desc.len() as u32).to_le_bytes());
+    out[34..38].copy_from_slice(&(msg_bytes.len() as u32).to_le_bytes());
+    let d_end = 38 + desc.len();
+    out[38..d_end].copy_from_slice(desc);
+    let total = d_end + msg_bytes.len();
+    out[d_end..total].copy_from_slice(msg_bytes);
+    &out[..total]
 }
 
 /// Device message 0x2AF8 carrying one head pose (head -> world, x y z w) at `timestamp_ns` on the
 /// glasses' IMU clock: `u16 BE command | u32 BE length | body` (no transaction id), a 32-byte LE header
 /// (category, description length at 16, message length at 28), the description, then
 /// `PerceptionMsg {1: GUID, 3: definition, 4: DevicePose {1: {1: position, 2: rotation}, 2: time}}`.
+#[cfg(test)]
 pub fn pose_message(q: Quat4, timestamp_ns: u64) -> Vec<u8> {
-    let (mut transform, mut pose, mut guid, mut msg) = (Proto::default(), Proto::default(), Proto::default(), Proto::default());
-    transform.message(1, &Proto::default());
-    transform.message(2, &Proto::rotation(q));
-    pose.message(1, &transform);
-    pose.varint(2, timestamp_ns);
-    guid.varint(1, GUID_HIGH);
-    guid.varint(2, DEFINITION_3DOF);
-    msg.message(1, &guid);
-    msg.varint(3, DEFINITION_3DOF);
-    msg.message(4, &pose);
-    let desc = REMOTE_TRACKER.as_bytes();
-    let mut body = vec![0u8; 32];
-    body[0..8].copy_from_slice(&PERCEPTION_CATEGORY.to_le_bytes());
-    body[16..20].copy_from_slice(&(desc.len() as u32).to_le_bytes());
-    body[28..32].copy_from_slice(&(msg.0.len() as u32).to_le_bytes());
-    body.extend_from_slice(desc);
-    body.extend_from_slice(&msg.0);
-    device_frame(&body)
+    let mut buf = [0u8; 160];
+    pose_message_into(q, timestamp_ns, &mut buf).to_vec()
 }
 
 /// Glasses mode LSR: render message 205 `{3: 2}` inside a device message of category 32. No reply.
-pub fn late_warp_message() -> Vec<u8> {
-    let inner = [0x00u8, 205, 0, 0, 0, 2, 0x18, 2];
-    let mut body = vec![0u8; 32];
-    body[0..8].copy_from_slice(&RENDERING_CATEGORY.to_le_bytes());
-    body[28..32].copy_from_slice(&(inner.len() as u32).to_le_bytes());
-    body.extend_from_slice(&inner);
-    device_frame(&body)
-}
-
-/// Heartbeat 0x2710 (every 50 ms on the connection that holds host render): 33 bytes, 1 then our clock.
-pub fn heartbeat(host_ns: u64) -> Vec<u8> {
-    let mut body = [0u8; 33];
-    body[0] = 1;
-    body[1..9].copy_from_slice(&host_ns.to_le_bytes());
-    let mut out = HEARTBEAT.to_be_bytes().to_vec();
-    out.extend_from_slice(&be32(33));
-    out.extend_from_slice(&body);
+pub fn late_warp_message() -> [u8; 46] {
+    const INNER: [u8; 8] = [0x00, 205, 0, 0, 0, 2, 0x18, 2];
+    let mut out = [0u8; 46];
+    out[0..2].copy_from_slice(&DEVICE_MESSAGE.to_be_bytes());
+    out[2..6].copy_from_slice(&be32(40));
+    out[6..14].copy_from_slice(&RENDERING_CATEGORY.to_le_bytes());
+    out[34..38].copy_from_slice(&(INNER.len() as u32).to_le_bytes());
+    out[38..46].copy_from_slice(&INNER);
     out
 }
 
-/// `FrameEmbeddedInfo` for one picture for both eyes: the pose it was drawn from, signed half-angle
-/// tangents for the whole picture, the stable plane, full late warp. `named`: the GUID that points the
-/// glasses at our pose stream; without it the record says "no turn" and `q` must be identity.
-pub fn payload(q: Quat4, tan_x: f32, tan_y: f32, pose_ns: u64, frame: u64, named: bool, plane_distance: f32) -> Vec<u8> {
-    let (mut pose, mut fov, mut point, mut normal, mut eye, mut body) =
-        (Proto::default(), Proto::default(), Proto::default(), Proto::default(), Proto::default(), Proto::default());
-    pose.message(1, &Proto::default());
-    pose.message(2, &Proto::rotation(q));
+/// Heartbeat 0x2710 (every 50 ms on the connection that holds host render): 33 bytes, 1 then our clock.
+pub fn heartbeat(host_ns: u64) -> [u8; 39] {
+    let mut out = [0u8; 39];
+    out[0..2].copy_from_slice(&HEARTBEAT.to_be_bytes());
+    out[2..6].copy_from_slice(&be32(33));
+    out[6] = 1;
+    out[7..15].copy_from_slice(&host_ns.to_le_bytes());
+    out
+}
+
+/// Encodes `FrameEmbeddedInfo` directly into `out` (zero heap allocations).
+#[allow(clippy::too_many_arguments)]
+pub fn payload_into(
+    q: Quat4,
+    tan_x: f32,
+    tan_y: f32,
+    pose_ns: u64,
+    frame: u64,
+    named: bool,
+    plane_distance: f32,
+    out: &mut [u8; 160],
+) -> &[u8] {
+    let rot = rotation(q);
+    let mut pose = Proto::<32>::new();
+    pose.message(1, &[]);
+    pose.message(2, rot.as_slice());
+
+    let mut fov = Proto::<24>::new();
     fov.float(1, -tan_x);
     fov.float(2, tan_x);
     fov.float(3, tan_y);
     fov.float(4, -tan_y);
+
+    let mut point = Proto::<8>::new();
     point.float(3, -plane_distance);
+
+    let mut normal = Proto::<8>::new();
     normal.float(3, 1.0);
+
+    let mut eye = Proto::<72>::new();
+    eye.message(2, pose.as_slice());
+    eye.message(3, fov.as_slice());
+    eye.message(4, point.as_slice());
+    eye.message(5, normal.as_slice());
+
+    let mut body = Proto::<128>::new();
     body.varint(3, WARP_FULL);
     body.varint(7, pose_ns);
     if named {
         body.varint(4, GUID_HIGH);
         body.varint(5, DEFINITION_3DOF);
     }
-    eye.message(2, &pose);
-    eye.message(3, &fov);
-    eye.message(4, &point);
-    eye.message(5, &normal);
-    body.message(8, &eye);
+    body.message(8, eye.as_slice());
     body.varint(9, frame);
-    let mut out = MAGIC.to_le_bytes().to_vec();
-    out.extend_from_slice(&be32(body.0.len() as u32));
-    out.extend_from_slice(&MAGIC_LOW.to_le_bytes());
-    out.extend_from_slice(&body.0);
-    out
+
+    let body_bytes = body.as_slice();
+    out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
+    out[4..8].copy_from_slice(&be32(body_bytes.len() as u32));
+    out[8..12].copy_from_slice(&MAGIC_LOW.to_le_bytes());
+    let total = 12 + body_bytes.len();
+    out[12..total].copy_from_slice(body_bytes);
+    &out[..total]
+}
+
+/// `FrameEmbeddedInfo` for one picture for both eyes: the pose it was drawn from, signed half-angle
+/// tangents for the whole picture, the stable plane, full late warp. `named`: the GUID that points the
+/// glasses at our pose stream; without it the record says "no turn" and `q` must be identity.
+#[cfg(test)]
+pub fn payload(q: Quat4, tan_x: f32, tan_y: f32, pose_ns: u64, frame: u64, named: bool, plane_distance: f32) -> Vec<u8> {
+    let mut buf = [0u8; 160];
+    payload_into(q, tan_x, tan_y, pose_ns, frame, named, plane_distance, &mut buf).to_vec()
 }
 
 /// The pixel code: each byte as 9 pixels (8 data pixels, bit 0 leftmost, white = 1; then a parity
 /// pixel, white when the byte has an even number of ones), framed `[len lo][len hi][lo + hi + 0x3F]
 /// payload [sum]`, black after it. One row of `width` 0/1 values, or None if it doesn't fit.
+#[cfg(test)]
 pub fn bits(payload: &[u8], width: usize) -> Option<Vec<u8>> {
     let n = payload.len();
-    if n > width / PIXELS_PER_BYTE - FRAMING {
+    if width / PIXELS_PER_BYTE < n + FRAMING {
         return None;
     }
-    let mut framed = vec![(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n + (n >> 8) + 0x3F) & 0xFF) as u8];
-    let mut sum = 0usize;
-    for &p in payload {
-        framed.push(p);
-        sum += p as usize;
-    }
-    framed.push((sum & 0xFF) as u8);
+    let header = [(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n + (n >> 8) + 0x3F) & 0xFF) as u8];
+    let sum = (payload.iter().map(|&p| p as usize).sum::<usize>() & 0xFF) as u8;
     let mut row = vec![0u8; width];
-    for (i, byte) in framed.iter().enumerate() {
-        let mut ones = 0;
+    let mut emit = |idx: usize, byte: u8| {
+        let base = idx * PIXELS_PER_BYTE;
+        let mut ones = 0u32;
         for bit in 0..8 {
             if byte >> bit & 1 == 1 {
-                row[i * PIXELS_PER_BYTE + bit] = 1;
+                row[base + bit] = 1;
                 ones += 1;
             }
         }
         if ones % 2 == 0 {
-            row[i * PIXELS_PER_BYTE + 8] = 1;
+            row[base + 8] = 1;
         }
+    };
+    for (i, &b) in header.iter().enumerate() {
+        emit(i, b);
     }
+    for (i, &b) in payload.iter().enumerate() {
+        emit(3 + i, b);
+    }
+    emit(3 + n, sum);
     Some(row)
 }
 
-/// The record as one RGBA8 row `width` pixels wide (white / black, opaque). None if it doesn't fit.
-pub fn record_row(q: Quat4, tan_x: f32, tan_y: f32, frame: u64, named: bool, width: usize) -> Option<Vec<u8>> {
-    let row = bits(&payload(q, tan_x, tan_y, 0, frame, named, PLANE_DISTANCE), width)?;
-    let mut out = vec![0u8; width * 4];
-    for (i, &b) in row.iter().enumerate() {
-        let v = if b == 1 { 255 } else { 0 };
-        out[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
+#[inline]
+fn write_byte_rgba(out: &mut [u8], byte_idx: usize, byte: u8) {
+    let base = byte_idx * PIXELS_PER_BYTE * 4;
+    let mut ones = 0u32;
+    for bit in 0..8 {
+        let on = (byte >> bit) & 1 == 1;
+        ones += on as u32;
+        let v = if on { 255 } else { 0 };
+        let o = base + bit * 4;
+        out[o] = v;
+        out[o + 1] = v;
+        out[o + 2] = v;
+        out[o + 3] = 255;
     }
-    Some(out)
+    let pv = if ones % 2 == 0 { 255 } else { 0 };
+    let o = base + 8 * 4;
+    out[o] = pv;
+    out[o + 1] = pv;
+    out[o + 2] = pv;
+    out[o + 3] = 255;
+}
+
+/// Writes the record directly as one opaque RGBA8 row `width` pixels wide into `out` (reusing its
+/// allocation, zero intermediate heap allocations). Returns false if it doesn't fit.
+pub fn record_row_into(q: Quat4, tan_x: f32, tan_y: f32, frame: u64, named: bool, width: usize, out: &mut Vec<u8>) -> bool {
+    let mut pbuf = [0u8; 160];
+    let p = payload_into(q, tan_x, tan_y, 0, frame, named, PLANE_DISTANCE, &mut pbuf);
+    let n = p.len();
+    if width / PIXELS_PER_BYTE < n + FRAMING {
+        return false;
+    }
+    let total_bytes = width * 4;
+    out.resize(total_bytes, 0);
+    let header = [(n & 0xFF) as u8, ((n >> 8) & 0xFF) as u8, ((n + (n >> 8) + 0x3F) & 0xFF) as u8];
+    let mut sum = 0usize;
+    for (i, &b) in header.iter().enumerate() {
+        write_byte_rgba(out, i, b);
+    }
+    for (i, &b) in p.iter().enumerate() {
+        sum += b as usize;
+        write_byte_rgba(out, 3 + i, b);
+    }
+    write_byte_rgba(out, 3 + n, (sum & 0xFF) as u8);
+    let used_px = (n + FRAMING) * PIXELS_PER_BYTE;
+    for px in out[used_px * 4..].as_chunks_mut::<4>().0 {
+        *px = [0, 0, 0, 255];
+    }
+    true
+}
+
+/// The record as one RGBA8 row `width` pixels wide (white / black, opaque). None if it doesn't fit.
+#[cfg(test)]
+pub fn record_row(q: Quat4, tan_x: f32, tan_y: f32, frame: u64, named: bool, width: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(width * 4);
+    record_row_into(q, tan_x, tan_y, frame, named, width, &mut out).then_some(out)
 }
 
 /// Reads a row of 0/1 pixels back into the payload; None if framing, parity or checksum is wrong.
@@ -275,8 +398,8 @@ pub fn display_rotation_from_calibration(json: &serde_json::Value) -> Option<[f6
     if a.iter().zip(&b).map(|(x, y)| x * y).sum::<f64>() < 0.0 {
         b = b.map(|v| -v);
     }
-    let q: Vec<f64> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
-    let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    let q = [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]];
+    let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
     (n > 0.5).then(|| [q[0] / n, q[1] / n, q[2] / n, q[3] / n])
 }
 
@@ -300,8 +423,8 @@ pub fn gyro_temperature_table(json: &serde_json::Value) -> Option<Vec<(f64, [f64
 
 /// Whether host render is known on this firmware (2.1.0 or later).
 pub fn firmware_supports_host_render(version: &str) -> bool {
-    let parts: Vec<u32> = version.split('.').take(2).filter_map(|p| p.trim().parse().ok()).collect();
-    parts.len() == 2 && (parts[0] > 2 || (parts[0] == 2 && parts[1] >= 1))
+    let mut it = version.split('.').map(|p| p.trim().parse::<u32>().ok());
+    matches!((it.next().flatten(), it.next().flatten()), (Some(maj), Some(min)) if maj > 2 || (maj == 2 && min >= 1))
 }
 
 #[cfg(test)]
@@ -341,6 +464,9 @@ mod tests {
         assert_eq!(decode(&broken), None);
         let rgba = record_row(Q, 0.3855, 0.2409375, 1, true, 1920).unwrap();
         assert!(rgba.len() == 1920 * 4 && rgba.iter().all(|&v| v == 0 || v == 255));
+        // Narrow width must not underflow
+        assert_eq!(bits(&[1, 2, 3], 10), None);
+        assert_eq!(record_row(Q, 0.3855, 0.2409375, 1, true, 10), None);
     }
 
     #[test]

@@ -1,1 +1,7 @@
 target/
+hypr-plugin/xrwarp.so
+hypr-plugin/xrwarp.so.bad
+__pycache__/
+*.pyc
+*.orig
+*.rej

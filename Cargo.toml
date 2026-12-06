@@ -7,18 +7,26 @@ description = "Your connected monitors, held still around you in XREAL 1S glasse
 [dependencies]
 ab_glyph = "0.2"
 anyhow = "1"
+drm = "0.14"
+drm-ffi = "0.9"
 drm-fourcc = "2.2"
-gbm = { version = "0.18", default-features = false }
+gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
 glam = "0.29"
 glow = "0.17"
 khronos-egl = { version = "6", features = ["static"] }
 libc = "0.2"
 memmap2 = "0.9"
 serde_json = "1"
-wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = { version = "0.31", features = ["system"] }
-wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
 [profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
+[profile.profiling]
+inherits = "release"
 debug = 1
+strip = "none"
